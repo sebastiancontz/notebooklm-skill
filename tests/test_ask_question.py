@@ -8,7 +8,7 @@ from scripts.ask_question import (
     normalize_text,
     update_history_stability,
 )
-from scripts.config import NOTEBOOKLM_URL_PATTERN
+from scripts.config import NOTEBOOKLM_AUTHENTICATED_URL_PATTERN, NOTEBOOKLM_URL_PATTERN
 
 
 class FindCurrentTurnTests(unittest.TestCase):
@@ -80,6 +80,21 @@ class NotebookLMUrlPatternTests(unittest.TestCase):
             "https://notebook.google.com.evil.example/notebook/id",
         ):
             self.assertNotRegex(url, NOTEBOOKLM_URL_PATTERN)
+
+    def test_authenticated_pattern_rejects_public_landing(self):
+        for url in (
+            "https://notebook.google.com/",
+            "https://notebooklm.google.com/?authuser=0",
+            "https://notebook.google.com/notebook/id",
+        ):
+            self.assertRegex(url, NOTEBOOKLM_AUTHENTICATED_URL_PATTERN)
+
+        for url in (
+            "https://notebook.google.com/trynow",
+            "https://accounts.google.com/v3/signin/identifier?continue=https://notebook.google.com/",
+            "https://notebook.google.com.evil.example/",
+        ):
+            self.assertNotRegex(url, NOTEBOOKLM_AUTHENTICATED_URL_PATTERN)
 
 
 class HistoryStabilityTests(unittest.TestCase):

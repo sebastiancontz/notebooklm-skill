@@ -33,6 +33,11 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 # NotebookLM URLs
 NOTEBOOKLM_URL_PATTERN = re.compile(r"^https://notebook(?:lm)?\.google\.com/")
+# Sin sesión, la raíz redirige a la landing pública (/trynow), que también calza con el patrón
+# anterior; con sesión queda en la raíz o en un cuaderno.
+NOTEBOOKLM_AUTHENTICATED_URL_PATTERN = re.compile(
+    r"^https://notebook(?:lm)?\.google\.com/(?:notebook/|[?#]|$)"
+)
 
 # NotebookLM Selectors
 QUERY_INPUT_SELECTORS = [

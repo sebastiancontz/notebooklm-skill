@@ -27,7 +27,7 @@ from config import (
     AUTH_INFO_FILE,
     BROWSER_STATE_DIR,
     DATA_DIR,
-    NOTEBOOKLM_URL_PATTERN,
+    NOTEBOOKLM_AUTHENTICATED_URL_PATTERN,
     STATE_FILE,
 )
 from browser_utils import BrowserFactory
@@ -119,7 +119,7 @@ class AuthManager:
             page.goto("https://notebooklm.google.com", wait_until="domcontentloaded")
 
             # Check if already authenticated
-            if NOTEBOOKLM_URL_PATTERN.match(page.url):
+            if NOTEBOOKLM_AUTHENTICATED_URL_PATTERN.match(page.url):
                 print("  ✅ Already authenticated!")
                 self._save_browser_state(context)
                 return True
@@ -131,7 +131,7 @@ class AuthManager:
             try:
                 # Wait for a recognized NotebookLM domain, not one embedded in a parameter
                 timeout_ms = int(timeout_minutes * 60 * 1000)
-                page.wait_for_url(NOTEBOOKLM_URL_PATTERN, timeout=timeout_ms)
+                page.wait_for_url(NOTEBOOKLM_AUTHENTICATED_URL_PATTERN, timeout=timeout_ms)
 
                 print(f"  ✅ Login successful!")
 
@@ -266,7 +266,7 @@ class AuthManager:
             page.goto("https://notebooklm.google.com", wait_until="domcontentloaded", timeout=30000)
 
             # Check if we can access NotebookLM
-            if NOTEBOOKLM_URL_PATTERN.match(page.url):
+            if NOTEBOOKLM_AUTHENTICATED_URL_PATTERN.match(page.url):
                 print("  ✅ Authentication is valid")
                 return True
             else:
