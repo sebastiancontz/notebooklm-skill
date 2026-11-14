@@ -16,7 +16,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from patchright.sync_api import sync_playwright
+from patchright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent))
@@ -26,8 +26,8 @@ from notebook_manager import NotebookLibrary
 from config import (
     DEFAULT_HEADLESS,
     DEFAULT_NOTEBOOK_ID,
+    NOTEBOOKLM_AUTHENTICATED_URL_PATTERN,
     NOTEBOOKLM_DEBUG,
-    NOTEBOOKLM_URL_PATTERN,
     QUERY_TIMEOUT_SECONDS,
     QUERY_INPUT_SELECTORS,
     SHOW_BROWSER_DEFAULT,
@@ -45,6 +45,67 @@ FOLLOW_UP_REMINDER = (
     "that includes all necessary context (since each question opens a new browser session)."
 )
 
+# Tiempos de espera (segundos). Polling corto: page.evaluate es barato frente a la latencia.
+POLL_SECONDS = 0.25
+HISTORY_QUIET_SECONDS = 0.6
+HISTORY_EMPTY_GRACE_SECONDS = 4.0
+HISTORY_SETTLE_MAX_SECONDS = 12.0
+SEND_DISABLED_SECONDS = 1.0
+SEND_BUTTON_TIMEOUT_SECONDS = 8.0
+SUBMIT_CONFIRMATION_SECONDS = 10.0
+ANSWER_SETTLE_SECONDS = 1.0
+ANSWER_STALL_FALLBACK_SECONDS = 30.0
+
+# Snapshot del chat en una sola llamada: turnos, si está generando y si el historial carga.
+# Las señales de "terminado" se excluyen del cuerpo de la respuesta para que un botón
+# "copiar" de un bloque de código no marque la respuesta como completa a mitad del stream.
+CHAT_STATE_JS = """() => {
+    const clean = (text) => (text || '').replace(/\\s+/g, ' ').trim();
+    const visible = (element) => Boolean(
+        element && (element.offsetWidth || element.offsetHeight || element.getClientRects().length)
+    );
+    const iconNames = (button) => Array.from(button.querySelectorAll('mat-icon, [fonticon]'))
+        .map((icon) => clean(icon.getAttribute('fonticon') || icon.textContent));
+    const ACTION_ICONS = ['content_copy', 'copy_all', 'copy', 'thumb_up', 'thumb_down'];
+    const ACTION_LABEL = /copy model response|rate response|copiar|calificar/i;
+    const turns = Array.from(document.querySelectorAll('.chat-message-pair'))
+        .map((pair, index) => {
+            const promptEl = pair.querySelector('.from-user-container .message-text-content');
+            const answerContainer = pair.querySelector('.to-user-container');
+            const answerEl = answerContainer
+                ? answerContainer.querySelector('.message-text-content')
+                : null;
+            const outsideBody = (element) => !answerEl || !answerEl.contains(element);
+            const hasActions = Boolean(answerContainer) && (
+                Array.from(answerContainer.querySelectorAll('chat-actions')).some(outsideBody)
+                || Array.from(answerContainer.querySelectorAll('button'))
+                    .filter(outsideBody)
+                    .some((button) => ACTION_LABEL.test(button.getAttribute('aria-label') || '')
+                        || iconNames(button).some((name) => ACTION_ICONS.includes(name)))
+            );
+            const isThinking = Boolean(answerContainer && answerContainer.querySelector(
+                '.thinking-animation, .thinking-message'
+            ));
+            return {
+                index,
+                prompt: clean(promptEl ? promptEl.innerText : ''),
+                answer: clean(answerEl ? answerEl.innerText : ''),
+                has_actions: hasActions,
+                is_thinking: isThinking,
+            };
+        })
+        .filter((turn) => turn.prompt || turn.answer);
+    const queryBox = document.querySelector('query-box') || document;
+    const generating = Array.from(queryBox.querySelectorAll('button'))
+        .filter(visible)
+        .some((button) => /stop|detener/i.test(button.getAttribute('aria-label') || '')
+            || iconNames(button).some((name) => ['stop', 'stop_circle'].includes(name)));
+    const historyLoading = Array.from(
+        document.querySelectorAll('.chat-history-loading, [class*="chat-history-loading"]')
+    ).some(visible);
+    return {turns, generating, history_loading: historyLoading};
+}"""
+
 
 def normalize_text(text):
     return re.sub(r"\s+", " ", (text or "")).strip()
@@ -61,14 +122,44 @@ def count_turn_parts(turns):
     return prompts, answers
 
 
-def update_history_stability(previous_snapshot, current_snapshot, stable_polls):
-    """Require two unchanged polls before treating chat history as loaded."""
-    stable_polls = stable_polls + 1 if current_snapshot == previous_snapshot else 0
-    return stable_polls, stable_polls >= 2
+def history_is_settled(*, loading, seen_loader, quiet_for, turn_count, elapsed):
+    """Decide si el historial del chat ya cargó, sin esperas fijas.
+
+    Observado en vivo (2026-11): el input aparece ~1 s antes que el historial, que llega en
+    un solo bloque mientras `.chat-history-loading` está visible. Señales, en orden:
+    - Spinner visible: aún cargando.
+    - Snapshot cambiando: esperar HISTORY_QUIET_SECONDS sin cambios.
+    - Spinner visto y ya oculto, o turnos presentes: cargado.
+    - Sin spinner ni turnos (selector renombrado o cuaderno vacío): esperar un margen de gracia.
+    """
+    if loading or quiet_for < HISTORY_QUIET_SECONDS:
+        return False
+    return seen_loader or turn_count > 0 or elapsed >= HISTORY_EMPTY_GRACE_SECONDS
+
+
+def completion_reason(turn, *, generating, stop_seen, stable_for):
+    """Devuelve por qué la respuesta está completa, o None si sigue en curso.
+
+    Señales independientes para que un renombre de Google no rompa la detección:
+    - "actions": NotebookLM montó la barra final (chat-actions / copiar / calificar).
+    - "stopped": se vio el botón "Stop generating", ya desapareció y el texto está quieto.
+    - "stalled": último recurso si ninguna señal existe; texto quieto por mucho tiempo.
+    """
+    if not turn or not normalize_text(turn.get("answer")) or turn.get("is_thinking"):
+        return None
+    if turn.get("has_actions"):
+        return "actions"
+    if generating:
+        return None
+    if stop_seen and stable_for >= ANSWER_SETTLE_SECONDS:
+        return "stopped"
+    if not stop_seen and stable_for >= ANSWER_STALL_FALLBACK_SECONDS:
+        return "stalled"
+    return None
 
 
 def completed_answer(turn):
-    """Devuelve texto solo cuando NotebookLM monta la barra final de acciones."""
+    """Devuelve texto solo cuando el turno fue marcado como completo."""
     if not turn or not turn.get("is_complete"):
         return None
     return normalize_text(turn.get("answer")) or None
@@ -200,100 +291,65 @@ def ask_notebooklm(
         debug_log("  🌐 Opening notebook...")
         page.goto(notebook_url, wait_until="domcontentloaded")
 
-        # Wait for NotebookLM
-        page.wait_for_url(NOTEBOOKLM_URL_PATTERN, timeout=10000)
-
-        # Wait for query input (MCP approach)
-        debug_log("  ⏳ Waiting for query input...")
-        query_element = None
-        input_selector = None
-
-        for selector in QUERY_INPUT_SELECTORS:
-            try:
-                query_element = page.wait_for_selector(
-                    selector,
-                    timeout=10000,
-                    state="visible"  # Only check visibility, not disabled!
-                )
-                if query_element:
-                    input_selector = selector
-                    debug_log(f"  ✓ Found input: {selector}")
-                    break
-            except:
-                continue
-
-        if not query_element:
-            print("  ❌ Could not find query input")
+        # Sin sesión, NotebookLM redirige a /trynow o a accounts.google.com: fallar rápido y claro
+        try:
+            page.wait_for_url(NOTEBOOKLM_AUTHENTICATED_URL_PATTERN, timeout=10000)
+        except PlaywrightTimeoutError:
+            print(f"  ❌ NotebookLM no abrió el cuaderno (URL actual: {page.url})")
+            print("     La sesión pudo expirar. Ejecuta: python scripts/run.py auth_manager.py reauth")
             return None
 
-        def extract_turns():
-            return page.evaluate("""() => {
-                const clean = (text) => (text || '').replace(/\\s+/g, ' ').trim();
-                return Array.from(document.querySelectorAll('.chat-message-pair'))
-                    .map((pair, index) => {
-                        const promptEl = pair.querySelector('.from-user-container .message-text-content');
-                        const answerContainer = pair.querySelector('.to-user-container');
-                        const answerEl = answerContainer
-                            ? answerContainer.querySelector('.message-text-content')
-                            : null;
-                        const answerMessage = answerEl
-                            ? answerEl.closest('chat-message') || answerContainer
-                            : answerContainer;
-                        // NotebookLM renombró el ícono de content_copy a copy (2026-10);
-                        // la etiqueta del botón es la señal más estable
-                        const hasCopyAction = answerMessage
-                            ? Array.from(answerMessage.querySelectorAll('button')).some((button) =>
-                                /^copy model response/i.test(clean(button.getAttribute('aria-label')))
-                                || Array.from(button.querySelectorAll('mat-icon')).some((icon) =>
-                                    ['content_copy', 'copy_all', 'copy'].includes(
-                                        clean(icon.getAttribute('fonticon') || icon.textContent)
-                                    )
-                                ))
-                            : false;
-                        return {
-                            index,
-                            prompt: clean(promptEl ? promptEl.innerText : ''),
-                            answer: clean(answerEl ? answerEl.innerText : ''),
-                            is_complete: hasCopyAction
-                        };
-                    })
-                    .filter((turn) => turn.prompt || turn.answer);
-            }""")
+        # Una sola espera para todos los selectores (antes: hasta 10 s por selector en serie)
+        debug_log("  ⏳ Waiting for query input...")
+        input_selector = ", ".join(QUERY_INPUT_SELECTORS)
+        try:
+            page.wait_for_selector(input_selector, timeout=15000, state="visible")
+        except PlaywrightTimeoutError:
+            print("  ❌ Could not find query input")
+            return None
+        input_ready_at = time.time()
 
-        before_turns = extract_turns()
-        before_prompts, before_answers = count_turn_parts(before_turns)
-        before_prompt_counter = Counter(
-            normalize_text(turn.get("prompt"))
-            for turn in before_turns
-            if turn.get("prompt")
-        )
-        before_snapshot = (before_prompt_counter, before_prompts, before_answers)
-        stable_history_polls = 0
-        settle_deadline = time.time() + 15
-        while time.time() < settle_deadline:
-            time.sleep(1.5)
-            now_turns = extract_turns()
-            now_prompts, now_answers = count_turn_parts(now_turns)
-            now_prompt_counter = Counter(
+        def read_chat_state():
+            return page.evaluate(CHAT_STATE_JS)
+
+        def history_snapshot(turns):
+            prompt_counter = Counter(
                 normalize_text(turn.get("prompt"))
-                for turn in now_turns
+                for turn in turns
                 if turn.get("prompt")
             )
-            now_snapshot = (now_prompt_counter, now_prompts, now_answers)
-            stable_history_polls, history_is_stable = update_history_stability(
-                before_snapshot,
-                now_snapshot,
-                stable_history_polls,
-            )
-            before_turns = now_turns
-            before_prompts = now_prompts
-            before_answers = now_answers
-            before_prompt_counter = now_prompt_counter
-            before_snapshot = now_snapshot
-            if history_is_stable:
-                break
+            return prompt_counter, count_turn_parts(turns)
 
-        debug_log(f"  🔎 Before submit: prompts={before_prompts}, responses={before_answers}")
+        # Esperar a que el historial cargue (spinner .chat-history-loading) en vez de dormir fijo
+        state = read_chat_state()
+        snapshot = history_snapshot(state["turns"])
+        seen_loader = state["history_loading"]
+        last_change_at = time.time()
+        while True:
+            now = time.time()
+            if history_is_settled(
+                loading=state["history_loading"],
+                seen_loader=seen_loader,
+                quiet_for=now - last_change_at,
+                turn_count=len(state["turns"]),
+                elapsed=now - input_ready_at,
+            ):
+                break
+            if now - input_ready_at >= HISTORY_SETTLE_MAX_SECONDS:
+                debug_log("  ⚠️ History did not settle in time; continuing with current snapshot")
+                break
+            time.sleep(POLL_SECONDS)
+            state = read_chat_state()
+            seen_loader = seen_loader or state["history_loading"]
+            new_snapshot = history_snapshot(state["turns"])
+            if new_snapshot != snapshot:
+                snapshot = new_snapshot
+                last_change_at = time.time()
+
+        debug_log(
+            f"  ⏱️ History settled in {time.time() - input_ready_at:.2f}s "
+            f"(loader seen={seen_loader})"
+        )
 
         # Type question (human-like, fast)
         debug_log("  ⏳ Typing question...")
@@ -301,6 +357,11 @@ def ask_notebooklm(
         if not StealthUtils.human_type(page, input_selector, question):
             print("  ❌ Could not confirm question text before submit")
             return None
+
+        # Snapshot de referencia justo antes de enviar (incluye cualquier cambio durante el tipeo)
+        before_turns = read_chat_state()["turns"]
+        before_prompt_counter, (before_prompts, before_answers) = history_snapshot(before_turns)
+        debug_log(f"  🔎 Before submit: prompts={before_prompts}, responses={before_answers}")
 
         def click_send_button():
             find_send_button = """() => {
@@ -319,23 +380,25 @@ def ask_notebooklm(
                     || null;
             }"""
 
-            disabled_once = False
-            deadline = time.time() + 8
+            # "disabled" solo si el botón sigue deshabilitado de forma continua un rato:
+            # Angular puede tardar unos ms en habilitarlo tras el input.
+            disabled_since = None
+            deadline = time.time() + SEND_BUTTON_TIMEOUT_SECONDS
             while time.time() < deadline:
                 try:
                     button = page.evaluate_handle(find_send_button).as_element()
                     if button:
                         if not button.is_enabled():
-                            if disabled_once:
+                            disabled_since = disabled_since or time.time()
+                            if time.time() - disabled_since >= SEND_DISABLED_SECONDS:
                                 return "disabled"
-                            disabled_once = True
                         else:
                             button.click(timeout=2000)
                             return "clicked"
                 except Exception:
                     pass
 
-                time.sleep(0.5)
+                time.sleep(POLL_SECONDS)
 
             return "missing"
 
@@ -396,24 +459,28 @@ def ask_notebooklm(
             debug_log("  ⚠️ Send button not found/enabled; falling back to Enter")
             page.keyboard.press("Enter")
 
-        # Small pause
-        StealthUtils.random_delay(500, 1500)
-
-        # Esperar hasta que NotebookLM monte la barra final de acciones.
+        # Esperar a que la respuesta termine (barra de acciones, fin del botón Stop o estancamiento)
         debug_log("  ⏳ Waiting for answer...")
+        submitted_at = time.time()
 
         answer = None
         captured_turn = None
+        captured_reason = None
         last_current_turn = None
         last_turns = before_turns
         warned_positional_fallback = False
+        stop_seen = False
+        tracked_answer = None
+        tracked_answer_since = time.time()
         target_prompt = normalize_text(question)
-        submit_confirmation_deadline = time.time() + 10
+        submit_confirmation_deadline = time.time() + SUBMIT_CONFIRMATION_SECONDS
         deadline = time.time() + QUERY_TIMEOUT_SECONDS
 
         while time.time() < deadline:
-            turns = extract_turns()
+            state = read_chat_state()
+            turns = state["turns"]
             last_turns = turns
+            stop_seen = stop_seen or state["generating"]
             current_turn, association = find_current_turn(
                 turns,
                 (before_prompts, before_answers),
@@ -432,7 +499,7 @@ def ask_notebooklm(
                         "(el contador de preguntas no cambió)"
                     )
                     return None
-                time.sleep(1)
+                time.sleep(POLL_SECONDS)
                 continue
 
             if association == "position" and not warned_positional_fallback:
@@ -444,6 +511,17 @@ def ask_notebooklm(
 
             if current_turn:
                 last_current_turn = current_turn
+                current_text = normalize_text(current_turn.get("answer"))
+                if current_text != tracked_answer:
+                    tracked_answer = current_text
+                    tracked_answer_since = time.time()
+                captured_reason = completion_reason(
+                    current_turn,
+                    generating=state["generating"],
+                    stop_seen=stop_seen,
+                    stable_for=time.time() - tracked_answer_since,
+                )
+                current_turn["is_complete"] = captured_reason is not None
                 answer = completed_answer(current_turn)
                 if answer:
                     captured_turn = current_turn
@@ -461,7 +539,7 @@ def ask_notebooklm(
                         f"last_prompt={preview(last_prompt)}"
                     )
 
-            time.sleep(1)
+            time.sleep(POLL_SECONDS)
 
         if not answer:
             prompt_count, response_count = count_turn_parts(last_turns)
@@ -492,6 +570,15 @@ def ask_notebooklm(
 
         prompt_count, response_count = count_turn_parts(last_turns)
         debug_log(f"  🔎 After submit: prompts={prompt_count}, responses={response_count}")
+        debug_log(
+            f"  ⏱️ Answer complete in {time.time() - submitted_at:.2f}s "
+            f"(signal={captured_reason}, stop button seen={stop_seen})"
+        )
+        if captured_reason == "stalled":
+            print(
+                "  ⚠️ No se detectó la señal de fin de NotebookLM; se devuelve la respuesta "
+                f"tras {ANSWER_STALL_FALLBACK_SECONDS:.0f} s sin cambios (podría estar incompleta)"
+            )
         if captured_turn:
             debug_log(
                 "  🔎 Captured turn: "

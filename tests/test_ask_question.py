@@ -2,11 +2,16 @@ import unittest
 from collections import Counter
 
 from scripts.ask_question import (
+    ANSWER_SETTLE_SECONDS,
+    ANSWER_STALL_FALLBACK_SECONDS,
+    HISTORY_EMPTY_GRACE_SECONDS,
+    HISTORY_QUIET_SECONDS,
     completed_answer,
+    completion_reason,
     find_current_turn,
     format_submit_diagnostics,
+    history_is_settled,
     normalize_text,
-    update_history_stability,
 )
 from scripts.config import NOTEBOOKLM_AUTHENTICATED_URL_PATTERN, NOTEBOOKLM_URL_PATTERN
 
@@ -97,29 +102,64 @@ class NotebookLMUrlPatternTests(unittest.TestCase):
             self.assertNotRegex(url, NOTEBOOKLM_AUTHENTICATED_URL_PATTERN)
 
 
-class HistoryStabilityTests(unittest.TestCase):
-    def test_transient_empty_history_does_not_settle(self):
-        empty_snapshot = (Counter(), 0, 0)
-        loaded_snapshot = (Counter({"Historical question": 10}), 10, 10)
-
-        stable_polls, settled = update_history_stability(
-            empty_snapshot, empty_snapshot, 0
+class HistorySettleTests(unittest.TestCase):
+    def settled(self, **overrides):
+        state = dict(
+            loading=False,
+            seen_loader=False,
+            quiet_for=HISTORY_QUIET_SECONDS,
+            turn_count=0,
+            elapsed=0.0,
         )
-        self.assertEqual((stable_polls, settled), (1, False))
+        state.update(overrides)
+        return history_is_settled(**state)
 
-        stable_polls, settled = update_history_stability(
-            empty_snapshot, loaded_snapshot, stable_polls
+    def test_visible_loader_never_settles(self):
+        self.assertFalse(self.settled(loading=True, seen_loader=True, turn_count=10, elapsed=99))
+
+    def test_transient_empty_history_without_loader_waits_for_grace(self):
+        # Observado en vivo: input visible ~2 s antes de que el historial aparezca
+        self.assertFalse(self.settled(elapsed=2.0))
+        self.assertTrue(self.settled(elapsed=HISTORY_EMPTY_GRACE_SECONDS))
+
+    def test_loader_seen_and_hidden_settles_even_when_empty(self):
+        self.assertTrue(self.settled(seen_loader=True, elapsed=1.0))
+
+    def test_loaded_history_settles_after_quiet_window(self):
+        self.assertFalse(self.settled(turn_count=10, quiet_for=0.2, elapsed=1.0))
+        self.assertTrue(self.settled(turn_count=10, elapsed=1.0))
+
+
+class CompletionReasonTests(unittest.TestCase):
+    def reason(self, turn, generating=False, stop_seen=True, stable_for=0.0):
+        return completion_reason(
+            turn, generating=generating, stop_seen=stop_seen, stable_for=stable_for
         )
-        self.assertEqual((stable_polls, settled), (0, False))
 
-        stable_polls, settled = update_history_stability(
-            loaded_snapshot, loaded_snapshot, stable_polls
-        )
-        self.assertEqual((stable_polls, settled), (1, False))
+    def test_action_bar_completes_immediately(self):
+        turn = {"answer": "Respuesta final.", "has_actions": True}
+        self.assertEqual(self.reason(turn, generating=True), "actions")
 
+    def test_thinking_or_empty_answer_is_never_complete(self):
+        for turn in (
+            {"answer": "Analyzing your files...", "is_thinking": True, "has_actions": True},
+            {"answer": "", "has_actions": True},
+        ):
+            with self.subTest(turn=turn):
+                self.assertIsNone(self.reason(turn, stable_for=999))
+
+    def test_stop_button_gone_completes_after_settle_without_action_bar(self):
+        turn = {"answer": "Respuesta final.", "has_actions": False}
+        self.assertIsNone(self.reason(turn, generating=True, stable_for=999))
+        self.assertIsNone(self.reason(turn, stable_for=ANSWER_SETTLE_SECONDS / 2))
+        self.assertEqual(self.reason(turn, stable_for=ANSWER_SETTLE_SECONDS), "stopped")
+
+    def test_stall_fallback_only_when_no_stop_signal_was_ever_seen(self):
+        turn = {"answer": "OBJETIVO-PASO: Paso 2, debido a que el", "has_actions": False}
+        self.assertIsNone(self.reason(turn, stop_seen=False, stable_for=ANSWER_SETTLE_SECONDS))
         self.assertEqual(
-            update_history_stability(loaded_snapshot, loaded_snapshot, stable_polls),
-            (2, True),
+            self.reason(turn, stop_seen=False, stable_for=ANSWER_STALL_FALLBACK_SECONDS),
+            "stalled",
         )
 
 
