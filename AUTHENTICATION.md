@@ -118,19 +118,16 @@ Even though we use `user_data_dir`, we **still need `state.json`** because:
 2. **Manual injection** is the only reliable way to load session cookies
 3. **Validation** - we can check if cookies are expired before launching
 
+## Concurrency Protection
+
+Because Chrome enforces a single-process lock on `user_data_dir`, `BrowserFactory.session()` wraps every browser launch with `profile_lock()` (`data/browser_state/.profile.lock`). Concurrent invocations serialize cleanly instead of corrupting the profile; for multi-question workflows, prefer single-session batching (`ask_question.py --question ... --question ...` or `--questions-file`).
+
 ## Code References
 
-**Setup:** `scripts/auth_manager.py:94-120`
-- Lines 100-113: Launch persistent context with `channel="chrome"`
-- Line 167: Save to `state.json` via `context.storage_state()`
-
-**Runtime:** `scripts/ask_question.py:77-118`
-- Lines 86-99: Launch persistent context
-- Lines 101-118: Manual cookie injection workaround
-
-**Validation:** `scripts/auth_manager.py:236-298`
-- Lines 262-275: Launch persistent context
-- Lines 277-287: Manual cookie injection for validation
+- **Profile lock & session lifecycle:** `BrowserFactory.session()` and `profile_lock()` in `scripts/browser_utils.py`
+- **Persistent context & cookie injection:** `BrowserFactory.launch_persistent_context()` and `BrowserFactory._inject_cookies()` in `scripts/browser_utils.py`
+- **Setup & validation:** `AuthManager.setup_auth()` and `AuthManager.validate_auth()` in `scripts/auth_manager.py`
+- **Runtime query usage:** `ask_notebooklm_batch()` in `scripts/ask_question.py`
 
 ## Related Issues
 

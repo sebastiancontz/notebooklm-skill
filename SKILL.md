@@ -5,266 +5,87 @@ description: Use this skill to query your Google NotebookLM notebooks directly f
 
 # NotebookLM Research Assistant Skill
 
-Interact with Google NotebookLM to query documentation with Gemini's source-grounded answers. Each question opens a fresh browser session, retrieves the answer exclusively from your uploaded documents, and closes.
+Query Google NotebookLM notebooks with source-grounded answers exclusively from uploaded documents. Each invocation opens Chrome via Patchright, answers one or more questions against the selected notebook, and closes cleanly.
 
-## When to Use This Skill
+## When to Use
 
-Trigger when user:
-- Mentions NotebookLM explicitly
-- Shares a NotebookLM URL (`https://notebook.google.com/notebook/...` or legacy `https://notebooklm.google.com/notebook/...`)
-- Asks to query their notebooks/documentation
-- Wants to add documentation to NotebookLM library
-- Uses phrases like "ask my NotebookLM", "check my docs", "query my notebook"
+Trigger when the user mentions NotebookLM, shares a `https://notebook.google.com/notebook/...` or `https://notebooklm.google.com/notebook/...` URL, or asks to query/manage their notebook library.
 
-## ⚠️ CRITICAL: Add Command - Smart Discovery
+## Always Use `run.py`
 
-When user wants to add a notebook without providing details:
-
-**SMART ADD (Recommended)**: Query the notebook first to discover its content:
-```bash
-# Step 1: Query the notebook about its content
-python scripts/run.py ask_question.py --question "What is the content of this notebook? What topics are covered? Provide a complete overview briefly and concisely" --notebook-url "[URL]"
-
-# Step 2: Use the discovered information to add it
-python scripts/run.py notebook_manager.py add --url "[URL]" --name "[Based on content]" --description "[Based on content]" --topics "[Based on content]"
-```
-
-**MANUAL ADD**: If user provides all details:
-- `--url` - The NotebookLM URL
-- `--name` - A descriptive name
-- `--description` - What the notebook contains (REQUIRED!)
-- `--topics` - Comma-separated topics (REQUIRED!)
-
-NEVER guess or use generic descriptions! If details missing, use Smart Add to discover them.
-
-## Critical: Always Use run.py Wrapper
-
-**NEVER call scripts directly. ALWAYS use `python scripts/run.py [script]`:**
+**Never invoke scripts directly; always run through `scripts/run.py`:**
 
 ```bash
-# ✅ CORRECT - Always use run.py:
-python scripts/run.py auth_manager.py status
-python scripts/run.py notebook_manager.py list
-python scripts/run.py ask_question.py --question "..."
-
-# ❌ WRONG - Never call directly:
-python scripts/auth_manager.py status  # Fails without venv!
+python scripts/run.py <script>.py [args...]
+python scripts/run.py --repair   # Rebuild/repair .venv dependencies and Chrome
 ```
 
-The `run.py` wrapper automatically:
-1. Creates `.venv` if needed
-2. Installs all dependencies
-3. Activates environment
-4. Executes script properly
+`run.py` skips `.venv` creation for pure-stdlib tools (`notebook_manager.py`, `cleanup_manager.py`) and automatically provisions `.venv` + Chrome (tracked via `.deps-stamp`) for browser scripts (`ask_question.py`, `auth_manager.py`).
 
 ## Core Workflow
 
-### Step 1: Check Authentication Status
-```bash
-python scripts/run.py auth_manager.py status
-```
-
-If not authenticated, proceed to setup.
-
-### Step 2: Authenticate (One-Time Setup)
-```bash
-# Browser MUST be visible for manual Google login
-python scripts/run.py auth_manager.py setup
-```
-
-**Important:**
-- Browser is VISIBLE for authentication
-- Browser window opens automatically
-- User must manually log in to Google
-- Tell user: "A browser window will open for Google login"
-
-### Step 3: Manage Notebook Library
-
-```bash
-# List all notebooks
-python scripts/run.py notebook_manager.py list
-
-# BEFORE ADDING: Ask user for metadata if unknown!
-# "What does this notebook contain?"
-# "What topics should I tag it with?"
-
-# Add notebook to library (ALL parameters are REQUIRED!)
-python scripts/run.py notebook_manager.py add \
-  --url "https://notebooklm.google.com/notebook/..." \
-  --name "Descriptive Name" \
-  --description "What this notebook contains" \  # REQUIRED - ASK USER IF UNKNOWN!
-  --topics "topic1,topic2,topic3"  # REQUIRED - ASK USER IF UNKNOWN!
-
-# Search notebooks by topic
-python scripts/run.py notebook_manager.py search --query "keyword"
-
-# Set active notebook
-python scripts/run.py notebook_manager.py activate --id notebook-id
-
-# Remove notebook
-python scripts/run.py notebook_manager.py remove --id notebook-id
-```
-
-### Quick Workflow
-1. Check library: `python scripts/run.py notebook_manager.py list`
-2. Ask question: `python scripts/run.py ask_question.py --question "..." --notebook-id ID`
-
-### Step 4: Ask Questions
-
-```bash
-# Basic query (uses active notebook if set)
-python scripts/run.py ask_question.py --question "Your question here"
-
-# Query specific notebook
-python scripts/run.py ask_question.py --question "..." --notebook-id notebook-id
-
-# Query with notebook URL directly
-python scripts/run.py ask_question.py --question "..." --notebook-url "https://..."
-
-# Show browser for debugging
-python scripts/run.py ask_question.py --question "..." --show-browser
-```
-
-## Follow-Up Mechanism (CRITICAL)
-
-Every NotebookLM answer ends with: **"EXTREMELY IMPORTANT: Is that ALL you need to know?"**
-
-**Required Claude Behavior:**
-1. **STOP** - Do not immediately respond to user
-2. **ANALYZE** - Compare answer to user's original request
-3. **IDENTIFY GAPS** - Determine if more information needed
-4. **ASK FOLLOW-UP** - If gaps exist, immediately ask:
+1. **Check / setup auth** (browser must be visible for manual Google login):
    ```bash
-   python scripts/run.py ask_question.py --question "Follow-up with context..."
+   python scripts/run.py auth_manager.py status
+   python scripts/run.py auth_manager.py setup
    ```
-5. **REPEAT** - Continue until information is complete
-6. **SYNTHESIZE** - Combine all answers before responding to user
+   Tell the user: *"A browser window will open for Google login."*
+
+2. **Manage notebook library** (`add` requires `--url`, `--name`, `--description`, `--topics`):
+   - **Smart Add (when metadata is unknown):** query the notebook first, then save discovered metadata:
+     ```bash
+     python scripts/run.py ask_question.py --question "What is the content of this notebook? What topics are covered? Provide a brief overview." --notebook-url "[URL]"
+     python scripts/run.py notebook_manager.py add --url "[URL]" --name "[Name]" --description "[Description]" --topics "[topic1,topic2]"
+     ```
+   - Never guess descriptions or topics.
+
+3. **Ask questions** (single or single-session batch):
+   ```bash
+   python scripts/run.py ask_question.py --question "Your question"
+   python scripts/run.py ask_question.py --question "..." --notebook-id ID [--show-browser] [--debug]
+   python scripts/run.py ask_question.py --question "Q1" --question "Q2" --no-reminder --json
+   python scripts/run.py ask_question.py --questions-file questions.json --json
+   ```
+
+## Follow-Up Mechanism
+
+Unless `--no-reminder` is set, answers end with **"EXTREMELY IMPORTANT: Is that ALL you need to know?"**:
+1. Review the answer against the user's request.
+2. If gaps remain, send follow-up questions with full context (using repeated `--question` when questions are known upfront so they share one browser session).
+3. Synthesize all answers before responding to the user.
 
 ## Script Reference
 
-### Authentication Management (`auth_manager.py`)
-```bash
-python scripts/run.py auth_manager.py setup    # Initial setup (browser visible)
-python scripts/run.py auth_manager.py status   # Check authentication
-python scripts/run.py auth_manager.py status --validate # Live auth check
-python scripts/run.py auth_manager.py reauth   # Re-authenticate (browser visible)
-python scripts/run.py auth_manager.py clear    # Clear authentication
-```
+- **Auth (`auth_manager.py`):** `setup [--headless] [--timeout MIN]`, `status [--validate]`, `validate`, `reauth [--timeout MIN]`, `clear`
+- **Library (`notebook_manager.py`):** `add --url URL --name NAME --description DESC --topics TOPICS [--content-types ...] [--use-cases ...] [--tags ...]`, `list`, `search --query Q`, `activate --id ID`, `update --id ID [...]`, `remove --id ID`, `stats`
+- **Query (`ask_question.py`):** `--question Q` (repeatable), `--questions-file PATH` (JSON array or line-separated), `--notebook-id ID`, `--notebook-url URL`, `--show-browser`, `--debug`, `--json`, `--no-reminder`
+- **Cleanup (`cleanup_manager.py`):** `[--confirm] [--preserve-library] [--force]`
 
-### Notebook Management (`notebook_manager.py`)
-```bash
-python scripts/run.py notebook_manager.py add --url URL --name NAME --description DESC --topics TOPICS
-python scripts/run.py notebook_manager.py list
-python scripts/run.py notebook_manager.py search --query QUERY
-python scripts/run.py notebook_manager.py activate --id ID
-python scripts/run.py notebook_manager.py remove --id ID
-python scripts/run.py notebook_manager.py update --id ID [--name NAME] [--description DESC] [--topics TOPICS] [--tags TAGS] [--url URL]
-python scripts/run.py notebook_manager.py stats
-```
+## Data & Configuration
 
-### Question Interface (`ask_question.py`)
-```bash
-python scripts/run.py ask_question.py --question "..." [--notebook-id ID] [--notebook-url URL] [--show-browser] [--debug]
-```
+All local state lives in `data/` (`library.json`, `auth_info.json`, `browser_state/`) and is excluded by `.gitignore`.
 
-### Data Cleanup (`cleanup_manager.py`)
-```bash
-python scripts/run.py cleanup_manager.py                    # Preview cleanup
-python scripts/run.py cleanup_manager.py --confirm          # Execute cleanup
-python scripts/run.py cleanup_manager.py --confirm --preserve-library # Keep notebooks
-```
-
-## Environment Management
-
-The virtual environment is automatically managed:
-- First run creates `.venv` automatically
-- Dependencies install automatically
-- Google Chrome installs automatically for Patchright
-- Everything isolated in skill directory
-- Repair manually with `python scripts/run.py --repair` if dependencies drift
-
-Manual setup (only if automatic fails):
-```bash
-python -m venv .venv
-source .venv/bin/activate  # Linux/Mac
-pip install -r requirements.txt
-python -m patchright install chrome
-```
-
-## Data Storage
-
-All data stored in `~/.claude/skills/notebooklm/data/`:
-- `library.json` - Notebook metadata
-- `auth_info.json` - Authentication status
-- `browser_state/` - Browser cookies and session
-
-**Security:** Protected by `.gitignore`, never commit to git.
-
-## Configuration
-
-Optional `.env` file in skill directory:
+Optional `.env` variables:
 ```env
-HEADLESS=false           # Browser visibility
-SHOW_BROWSER=false       # Default browser display
-DEFAULT_NOTEBOOK_ID=     # Default notebook (must exist in library; fails explicitly if not)
-NOTEBOOKLM_DEBUG=1       # Detailed diagnostics
+HEADLESS=true
+SHOW_BROWSER=false
+DEFAULT_NOTEBOOK_ID=
+NOTEBOOKLM_DEBUG=0
+LOGIN_TIMEOUT_MINUTES=10
+QUERY_TIMEOUT_SECONDS=300
+PAGE_LOAD_TIMEOUT=30000
+NOTEBOOKLM_USER_AGENT=
+NOTEBOOKLM_NO_SANDBOX=0
 ```
 
-## Decision Flow
-
-```
-User mentions NotebookLM
-    ↓
-Check auth → python scripts/run.py auth_manager.py status
-    ↓
-If not authenticated → python scripts/run.py auth_manager.py setup
-    ↓
-Check/Add notebook → python scripts/run.py notebook_manager.py list/add (with --description)
-    ↓
-Activate notebook → python scripts/run.py notebook_manager.py activate --id ID
-    ↓
-Ask question → python scripts/run.py ask_question.py --question "..."
-    ↓
-See "Is that ALL you need?" → Ask follow-ups until complete
-    ↓
-Synthesize and respond to user
-```
-
-## Troubleshooting
+## Troubleshooting & Resources
 
 | Problem | Solution |
 |---------|----------|
-| ModuleNotFoundError | Use `run.py` wrapper |
-| Authentication fails | Browser must be visible for setup! --show-browser |
-| Rate limit (50/day) | Wait or switch Google account |
-| Browser crashes | `python scripts/run.py cleanup_manager.py --confirm --preserve-library` |
-| Notebook not found | Check with `notebook_manager.py list` |
+| `ModuleNotFoundError` | Run via `python scripts/run.py <script>.py` |
+| Auth expired / invalid | `python scripts/run.py auth_manager.py reauth` (visible browser) |
+| Browser crash / lock error | `python scripts/run.py cleanup_manager.py --confirm --preserve-library` |
+| Dependency drift | `python scripts/run.py --repair` |
+| Notebook not found | `python scripts/run.py notebook_manager.py list` |
 
-## Best Practices
-
-1. **Always use run.py** - Handles environment automatically
-2. **Check auth first** - Before any operations
-3. **Follow-up questions** - Don't stop at first answer
-4. **Browser visible for auth** - Required for manual login
-5. **Include context** - Each question is independent
-6. **Synthesize answers** - Combine multiple responses
-
-## Limitations
-
-- No session persistence (each question = new browser)
-- Rate limits on free Google accounts (50 queries/day)
-- Manual upload required (user must add docs to NotebookLM)
-- Browser overhead (few seconds per question)
-
-## Resources (Skill Structure)
-
-**Important directories and files:**
-
-- `scripts/` - All automation scripts (ask_question.py, notebook_manager.py, etc.)
-- `data/` - Local storage for authentication and notebook library
-- `references/` - Extended documentation:
-  - `api_reference.md` - Detailed API documentation for all scripts
-  - `troubleshooting.md` - Common issues and solutions
-  - `usage_patterns.md` - Best practices and workflow examples
-- `.venv/` - Isolated Python environment (auto-created on first run)
-- `.gitignore` - Protects sensitive data from being committed
+Extended docs: [references/api_reference.md](references/api_reference.md), [references/troubleshooting.md](references/troubleshooting.md), [references/usage_patterns.md](references/usage_patterns.md).

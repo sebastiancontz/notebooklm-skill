@@ -4,9 +4,13 @@ Environment Setup for NotebookLM Skill
 Manages virtual environment and dependencies automatically
 """
 
+from __future__ import annotations
+
+import argparse
+import hashlib
 import os
-import sys
 import subprocess
+import sys
 import venv
 from pathlib import Path
 
@@ -14,11 +18,12 @@ from pathlib import Path
 class SkillEnvironment:
     """Manages skill-specific virtual environment"""
 
-    def __init__(self):
+    def __init__(self, skill_dir: Path | None = None):
         # Skill directory paths
-        self.skill_dir = Path(__file__).parent.parent
+        self.skill_dir = Path(skill_dir) if skill_dir else Path(__file__).parent.parent
         self.venv_dir = self.skill_dir / ".venv"
         self.requirements_file = self.skill_dir / "requirements.txt"
+        self.deps_stamp_file = self.venv_dir / ".deps-stamp"
 
         # Python executable in venv
         if os.name == 'nt':  # Windows
@@ -28,12 +33,30 @@ class SkillEnvironment:
             self.venv_python = self.venv_dir / "bin" / "python"
             self.venv_pip = self.venv_dir / "bin" / "pip"
 
-    def ensure_venv(self) -> bool:
-        """Ensure virtual environment exists and is set up"""
+    def requirements_hash(self) -> str:
+        """Return SHA-256 hex digest of requirements.txt, or empty string if missing."""
+        if not self.requirements_file.exists():
+            return ""
+        return hashlib.sha256(self.requirements_file.read_bytes()).hexdigest()
 
-        # Check if we're already in the correct venv
-        if self.is_in_skill_venv():
-            print("✅ Already running in skill virtual environment")
+    def write_deps_stamp(self) -> None:
+        """Record the current requirements hash inside the virtual environment."""
+        self.venv_dir.mkdir(parents=True, exist_ok=True)
+        self.deps_stamp_file.write_text(self.requirements_hash(), encoding="utf-8")
+
+    def is_deps_stamp_current(self) -> bool:
+        """Return True when the recorded stamp matches requirements.txt."""
+        if not self.deps_stamp_file.exists():
+            return False
+        return self.deps_stamp_file.read_text(encoding="utf-8").strip() == self.requirements_hash()
+
+    def ensure_venv(self, force_reinstall: bool = False) -> bool:
+        """Ensure virtual environment exists and dependencies are installed."""
+        if not force_reinstall and self.venv_python.exists() and self.is_deps_stamp_current():
+            if self.is_in_skill_venv():
+                print("✅ Already running in skill virtual environment")
+            else:
+                print("✅ Virtual environment is already up to date")
             return True
 
         # Create venv if it doesn't exist
@@ -43,7 +66,7 @@ class SkillEnvironment:
                 venv.create(self.venv_dir, with_pip=True)
                 print("✅ Virtual environment created")
             except Exception as e:
-                print(f"❌ Failed to create venv: {e}")
+                print(f"❌ Failed to create venv: {e}", file=sys.stderr)
                 return False
 
         # Install/update dependencies
@@ -59,13 +82,14 @@ class SkillEnvironment:
                 )
 
                 # Install requirements
-                result = subprocess.run(
+                subprocess.run(
                     [str(self.venv_python), "-m", "pip", "install", "-r", str(self.requirements_file)],
                     check=True,
                     capture_output=True,
                     text=True
                 )
                 print("✅ Dependencies installed")
+                self.write_deps_stamp()
 
                 # Install Chrome for Patchright (not Chromium!)
                 # Using real Chrome ensures cross-platform reliability and consistent browser fingerprinting
@@ -80,63 +104,35 @@ class SkillEnvironment:
                     )
                     print("✅ Chrome installed")
                 except subprocess.CalledProcessError as e:
-                    print(f"⚠️ Warning: Failed to install Chrome: {e}")
-                    print("   You may need to run manually: python -m patchright install chrome")
-                    print("   Chrome is required (not Chromium) for reliability!")
+                    print(f"⚠️ Warning: Failed to install Chrome: {e}", file=sys.stderr)
+                    print("   You may need to run manually: python -m patchright install chrome", file=sys.stderr)
+                    print("   Chrome is required (not Chromium) for reliability!", file=sys.stderr)
 
                 return True
             except subprocess.CalledProcessError as e:
-                print(f"❌ Failed to install dependencies: {e}")
-                print(f"   Output: {e.output if hasattr(e, 'output') else 'No output'}")
+                print(f"❌ Failed to install dependencies: {e}", file=sys.stderr)
+                output = getattr(e, 'stderr', None) or getattr(e, 'output', None) or 'No output'
+                print(f"   Output: {output}", file=sys.stderr)
                 return False
         else:
             print("⚠️ No requirements.txt found, skipping dependency installation")
+            self.write_deps_stamp()
             return True
 
     def is_in_skill_venv(self) -> bool:
-        """Check if we're already running in the skill's venv"""
+        """Check if we're already running in the skill's venv."""
         if hasattr(sys, 'real_prefix') or (hasattr(sys, 'base_prefix') and sys.base_prefix != sys.prefix):
-            # We're in a venv, check if it's ours
-            venv_path = Path(sys.prefix)
-            return venv_path == self.venv_dir
+            return Path(sys.prefix).resolve() == self.venv_dir.resolve()
         return False
 
     def get_python_executable(self) -> str:
-        """Get the correct Python executable to use"""
+        """Get the correct Python executable to use."""
         if self.venv_python.exists():
             return str(self.venv_python)
         return sys.executable
 
-    def run_script(self, script_name: str, args: list = None) -> int:
-        """Run a script with the virtual environment"""
-        script_path = self.skill_dir / "scripts" / script_name
-
-        if not script_path.exists():
-            print(f"❌ Script not found: {script_path}")
-            return 1
-
-        # Ensure venv is set up
-        if not self.ensure_venv():
-            print("❌ Failed to set up environment")
-            return 1
-
-        # Build command
-        cmd = [str(self.venv_python), str(script_path)]
-        if args:
-            cmd.extend(args)
-
-        print(f"🚀 Running: {script_name} with venv Python")
-
-        try:
-            # Run the script with venv Python
-            result = subprocess.run(cmd)
-            return result.returncode
-        except Exception as e:
-            print(f"❌ Failed to run script: {e}")
-            return 1
-
     def activate_instructions(self) -> str:
-        """Get instructions for manual activation"""
+        """Get instructions for manual activation."""
         if os.name == 'nt':
             activate = self.venv_dir / "Scripts" / "activate.bat"
             return f"Run: {activate}"
@@ -145,10 +141,8 @@ class SkillEnvironment:
             return f"Run: source {activate}"
 
 
-def main():
-    """Main entry point for environment setup"""
-    import argparse
-
+def main() -> int:
+    """Main entry point for environment setup."""
     parser = argparse.ArgumentParser(
         description='Setup NotebookLM skill environment'
     )
@@ -160,14 +154,9 @@ def main():
     )
 
     parser.add_argument(
-        '--run',
-        help='Run a script with the venv (e.g., --run ask_question.py)'
-    )
-
-    parser.add_argument(
-        'args',
-        nargs='*',
-        help='Arguments to pass to the script'
+        '--force',
+        action='store_true',
+        help='Force reinstall dependencies and Chrome even if stamp matches'
     )
 
     args = parser.parse_args()
@@ -178,27 +167,24 @@ def main():
         if env.venv_dir.exists():
             print(f"✅ Virtual environment exists: {env.venv_dir}")
             print(f"   Python: {env.get_python_executable()}")
+            print(f"   Deps stamp current: {'Yes' if env.is_deps_stamp_current() else 'No'}")
             print(f"   To activate manually: {env.activate_instructions()}")
         else:
-            print(f"❌ No virtual environment found")
-            print(f"   Run setup_environment.py to create it")
-        return
+            print("❌ No virtual environment found")
+            print("   Run setup_environment.py to create it")
+        return 0
 
-    if args.run:
-        # Run a script with venv
-        return env.run_script(args.run, args.args)
-
-    # Default: ensure environment is set up
-    if env.ensure_venv():
+    if env.ensure_venv(force_reinstall=args.force):
         print("\n✅ Environment ready!")
         print(f"   Virtual env: {env.venv_dir}")
         print(f"   Python: {env.get_python_executable()}")
         print(f"\nTo activate manually: {env.activate_instructions()}")
-        print(f"Or run scripts directly: python setup_environment.py --run script_name.py")
-    else:
-        print("\n❌ Environment setup failed")
-        return 1
+        print("Or run scripts via: python scripts/run.py <script_name>.py")
+        return 0
+
+    print("\n❌ Environment setup failed", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main() or 0)
+    sys.exit(main())

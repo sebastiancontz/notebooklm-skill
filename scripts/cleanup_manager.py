@@ -4,10 +4,21 @@ Cleanup Manager for NotebookLM Skill
 Manages cleanup of skill data and browser state
 """
 
-import shutil
+from __future__ import annotations
+
 import argparse
 from pathlib import Path
-from typing import Dict, List, Any
+import shutil
+import sys
+from typing import Any, Dict, Optional
+
+if __package__:
+    from .config import DATA_DIR, SKILL_DIR
+else:
+    SCRIPTS_DIR = Path(__file__).resolve().parent
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    from config import DATA_DIR, SKILL_DIR
 
 
 class CleanupManager:
@@ -21,11 +32,10 @@ class CleanupManager:
     - Safe deletion with confirmation
     """
 
-    def __init__(self):
+    def __init__(self, data_dir: Optional[Path] = None):
         """Initialize the cleanup manager"""
-        # Skill directory paths
-        self.skill_dir = Path(__file__).parent.parent
-        self.data_dir = self.skill_dir / "data"
+        self.skill_dir = SKILL_DIR
+        self.data_dir = Path(data_dir) if data_dir else DATA_DIR
 
     def get_cleanup_paths(self, preserve_library: bool = False) -> Dict[str, Any]:
         """
@@ -39,9 +49,8 @@ class CleanupManager:
 
         Note: .venv is NEVER deleted - it's part of the skill infrastructure
         """
-        paths = {
+        paths: Dict[str, list[Dict[str, Any]]] = {
             'browser_state': [],
-            'sessions': [],
             'library': [],
             'auth': [],
             'other': []
@@ -58,26 +67,15 @@ class CleanupManager:
                     paths['browser_state'].append({
                         'path': str(item),
                         'size': size,
-                        'type': 'dir' if item.is_dir() else 'file'
+                        'type': 'dir' if item.is_dir() and not item.is_symlink() else 'file'
                     })
                     total_size += size
-
-            # Sessions
-            sessions_file = self.data_dir / "sessions.json"
-            if sessions_file.exists():
-                size = sessions_file.stat().st_size
-                paths['sessions'].append({
-                    'path': str(sessions_file),
-                    'size': size,
-                    'type': 'file'
-                })
-                total_size += size
 
             # Library (unless preserved)
             if not preserve_library:
                 library_file = self.data_dir / "library.json"
                 if library_file.exists():
-                    size = library_file.stat().st_size
+                    size = self._get_size(library_file)
                     paths['library'].append({
                         'path': str(library_file),
                         'size': size,
@@ -88,7 +86,7 @@ class CleanupManager:
             # Auth info
             auth_info = self.data_dir / "auth_info.json"
             if auth_info.exists():
-                size = auth_info.stat().st_size
+                size = self._get_size(auth_info)
                 paths['auth'].append({
                     'path': str(auth_info),
                     'size': size,
@@ -98,12 +96,12 @@ class CleanupManager:
 
             # Other files in data dir (but NEVER .venv!)
             for item in self.data_dir.iterdir():
-                if item.name not in ['browser_state', 'sessions.json', 'library.json', 'auth_info.json']:
+                if item.name not in ['browser_state', 'library.json', 'auth_info.json']:
                     size = self._get_size(item)
                     paths['other'].append({
                         'path': str(item),
                         'size': size,
-                        'type': 'dir' if item.is_dir() else 'file'
+                        'type': 'dir' if item.is_dir() and not item.is_symlink() else 'file'
                     })
                     total_size += size
 
@@ -114,13 +112,17 @@ class CleanupManager:
         }
 
     def _get_size(self, path: Path) -> int:
-        """Get size of file or directory in bytes"""
+        """Get size of file or directory in bytes, ignoring symlinks."""
+        if path.is_symlink():
+            return 0
         if path.is_file():
             return path.stat().st_size
-        elif path.is_dir():
+        if path.is_dir():
             total = 0
             try:
                 for item in path.rglob('*'):
+                    if item.is_symlink():
+                        continue
                     if item.is_file():
                         total += item.stat().st_size
             except Exception:
@@ -130,11 +132,12 @@ class CleanupManager:
 
     def _format_size(self, size: int) -> str:
         """Format size in human-readable form"""
+        value = float(size)
         for unit in ['B', 'KB', 'MB', 'GB']:
-            if size < 1024:
-                return f"{size:.1f} {unit}"
-            size /= 1024
-        return f"{size:.1f} TB"
+            if value < 1024:
+                return f"{value:.1f} {unit}"
+            value /= 1024
+        return f"{value:.1f} TB"
 
     def perform_cleanup(
         self,
@@ -164,27 +167,28 @@ class CleanupManager:
             }
 
         # Perform deletion
-        for category, items in cleanup_data['categories'].items():
+        for items in cleanup_data['categories'].values():
             for item_info in items:
                 path = Path(item_info['path'])
                 try:
-                    if path.exists():
-                        if path.is_dir():
-                            shutil.rmtree(path)
-                        else:
-                            path.unlink()
-                        deleted_items.append(str(path))
-                        deleted_size += item_info['size']
-                        print(f"  ✅ Deleted: {path.name}")
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                    elif path.is_dir():
+                        shutil.rmtree(path)
+                    else:
+                        continue
+                    deleted_items.append(str(path))
+                    deleted_size += item_info['size']
+                    print(f"  ✅ Deleted: {path.name}")
                 except Exception as e:
                     failed_items.append({
                         'path': str(path),
                         'error': str(e)
                     })
-                    print(f"  ❌ Failed: {path.name} ({e})")
+                    print(f"  ❌ Failed: {path.name} ({e})", file=sys.stderr)
 
-        # Recreate browser_state dir if everything was deleted
-        if not preserve_library and not failed_items:
+        # Ensure browser_state dir exists after clean sweep
+        if self.data_dir.exists() and not failed_items:
             browser_state_dir = self.data_dir / "browser_state"
             browser_state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -196,7 +200,7 @@ class CleanupManager:
             'failed_count': len(failed_items)
         }
 
-    def print_cleanup_preview(self, preserve_library: bool = False):
+    def print_cleanup_preview(self, preserve_library: bool = False) -> None:
         """Print a preview of what will be cleaned"""
         data = self.get_cleanup_paths(preserve_library)
 
@@ -223,7 +227,7 @@ class CleanupManager:
         print("Use --confirm to actually perform the cleanup.")
 
 
-def main():
+def main() -> int:
     """Command-line interface for cleanup management"""
     parser = argparse.ArgumentParser(
         description='Clean up NotebookLM skill data',
@@ -278,25 +282,27 @@ Examples:
 
             if response.lower() != 'yes':
                 print("Cleanup cancelled.")
-                return
+                return 0
 
         # Perform cleanup
         print("\n🗑️ Performing cleanup...")
         result = manager.perform_cleanup(args.preserve_library, dry_run=False)
 
-        print(f"\n✅ Cleanup complete!")
+        print("\n✅ Cleanup complete!")
         print(f"  Deleted: {result['deleted_count']} items")
         print(f"  Freed: {manager._format_size(result['deleted_size'])}")
 
         if result['failed_count'] > 0:
-            print(f"  ⚠️ Failed: {result['failed_count']} items")
+            print(f"  ⚠️ Failed: {result['failed_count']} items", file=sys.stderr)
+            return 1
+        return 0
 
-    else:
-        # Just show preview
-        manager.print_cleanup_preview(args.preserve_library)
-        print("\n💡 Note: Virtual environment (.venv) is never deleted")
-        print("   It's part of the skill infrastructure, not user data")
+    # Just show preview
+    manager.print_cleanup_preview(args.preserve_library)
+    print("\n💡 Note: Virtual environment (.venv) is never deleted")
+    print("   It's part of the skill infrastructure, not user data")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

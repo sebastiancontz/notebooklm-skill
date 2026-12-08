@@ -5,61 +5,139 @@ Manages a library of NotebookLM notebooks with metadata
 Based on the MCP server implementation
 """
 
-import json
+from __future__ import annotations
+
 import argparse
-import uuid
+from datetime import datetime
+import json
 import os
 from pathlib import Path
-from typing import Dict, List, Optional, Any
-from datetime import datetime
+import re
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional
+import unicodedata
+
+if __package__:
+    from .config import (
+        DATA_DIR,
+        LIBRARY_FILE,
+        NOTEBOOKLM_DEBUG,
+        NOTEBOOKLM_URL_PATTERN,
+        _env_bool,
+    )
+else:
+    SCRIPTS_DIR = Path(__file__).resolve().parent
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    from config import (
+        DATA_DIR,
+        LIBRARY_FILE,
+        NOTEBOOKLM_DEBUG,
+        NOTEBOOKLM_URL_PATTERN,
+        _env_bool,
+    )
+
+
+def slugify_notebook_id(name: str) -> str:
+    """Normalize a display name into a URL- and filesystem-safe ASCII slug."""
+    normalized = unicodedata.normalize("NFKD", name or "")
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text).strip("-")
+    if not slug:
+        raise ValueError(f"Notebook name '{name}' does not produce a valid ID")
+    return slug
+
+
+def validate_notebook_url(url: str) -> str:
+    """Validate that a notebook URL targets a recognized NotebookLM domain."""
+    cleaned = (url or "").strip()
+    if not NOTEBOOKLM_URL_PATTERN.match(cleaned):
+        raise ValueError(
+            f"Invalid NotebookLM URL '{url}'. Expected https://notebook.google.com/... "
+            "or https://notebooklm.google.com/..."
+        )
+    return cleaned
+
+
+def _parse_csv_list(raw: Optional[str]) -> Optional[List[str]]:
+    """Split a comma-separated CLI option into non-empty stripped items."""
+    if raw is None:
+        return None
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _validate_topics(topics: List[str]) -> List[str]:
+    """Ensure topics is a non-empty list of non-empty strings."""
+    cleaned = [t.strip() for t in topics if isinstance(t, str) and t.strip()]
+    if not cleaned:
+        raise ValueError("At least one non-empty topic is required")
+    return cleaned
 
 
 class NotebookLibrary:
     """Manages a collection of NotebookLM notebooks with metadata"""
 
-    def __init__(self):
+    def __init__(self, library_file: Optional[Path] = None):
         """Initialize the notebook library"""
-        # Store data within the skill directory
-        skill_dir = Path(__file__).parent.parent
-        self.data_dir = skill_dir / "data"
+        self.library_file = Path(library_file) if library_file else LIBRARY_FILE
+        self.data_dir = self.library_file.parent if library_file else DATA_DIR
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
-        self.library_file = self.data_dir / "library.json"
         self.notebooks: Dict[str, Dict[str, Any]] = {}
         self.active_notebook_id: Optional[str] = None
 
         # Load existing library
         self._load_library()
 
-    def _load_library(self):
+    def _load_library(self) -> None:
         """Load library from disk"""
         if self.library_file.exists():
             try:
-                with open(self.library_file, 'r') as f:
+                with open(self.library_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     self.notebooks = data.get('notebooks', {})
                     self.active_notebook_id = data.get('active_notebook_id')
-                    if os.getenv("NOTEBOOKLM_DEBUG", "").lower() in {"1", "true", "yes", "on"}:
+                    if _env_bool("NOTEBOOKLM_DEBUG", NOTEBOOKLM_DEBUG):
                         print(f"📚 Loaded library with {len(self.notebooks)} notebooks")
             except Exception as e:
-                print(f"⚠️ Error loading library: {e}")
+                print(f"⚠️ Error loading library: {e}", file=sys.stderr)
                 self.notebooks = {}
                 self.active_notebook_id = None
         else:
             self._save_library()
 
-    def _save_library(self):
-        """Save library to disk"""
+    def _save_library(self) -> None:
+        """Save library to disk atomically"""
+        tmp_path: Optional[str] = None
         try:
+            self.library_file.parent.mkdir(parents=True, exist_ok=True)
             data = {
                 'notebooks': self.notebooks,
                 'active_notebook_id': self.active_notebook_id,
                 'updated_at': datetime.now().isoformat()
             }
-            with open(self.library_file, 'w') as f:
-                json.dump(data, f, indent=2)
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                dir=str(self.library_file.parent),
+                prefix='.library_',
+                suffix='.tmp',
+                delete=False,
+                encoding='utf-8',
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(data, tmp_file, indent=2)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, self.library_file)
+            tmp_path = None
         except Exception as e:
-            print(f"❌ Error saving library: {e}")
+            print(f"❌ Error saving library: {e}", file=sys.stderr)
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def add_notebook(
         self,
@@ -86,25 +164,26 @@ class NotebookLibrary:
         Returns:
             The created notebook object
         """
-        # Generate ID from name
-        notebook_id = name.lower().replace(' ', '-').replace('_', '-')
+        validated_url = validate_notebook_url(url)
+        validated_topics = _validate_topics(topics)
+        notebook_id = slugify_notebook_id(name)
 
         # Check for duplicates
         if notebook_id in self.notebooks:
             raise ValueError(f"Notebook with ID '{notebook_id}' already exists")
 
-        # Create notebook object
+        now_iso = datetime.now().isoformat()
         notebook = {
             'id': notebook_id,
-            'url': url,
+            'url': validated_url,
             'name': name,
             'description': description,
-            'topics': topics,
+            'topics': validated_topics,
             'content_types': content_types or [],
             'use_cases': use_cases or [],
             'tags': tags or [],
-            'created_at': datetime.now().isoformat(),
-            'updated_at': datetime.now().isoformat(),
+            'created_at': now_iso,
+            'updated_at': now_iso,
             'use_count': 0,
             'last_used': None
         }
@@ -145,7 +224,7 @@ class NotebookLibrary:
             print(f"✅ Removed notebook: {notebook_id}")
             return True
 
-        print(f"⚠️ Notebook not found: {notebook_id}")
+        print(f"⚠️ Notebook not found: {notebook_id}", file=sys.stderr)
         return False
 
     def update_notebook(
@@ -172,6 +251,9 @@ class NotebookLibrary:
         if notebook_id not in self.notebooks:
             raise ValueError(f"Notebook not found: {notebook_id}")
 
+        validated_url = validate_notebook_url(url) if url is not None else None
+        validated_topics = _validate_topics(topics) if topics is not None else None
+
         notebook = self.notebooks[notebook_id]
 
         # Update fields if provided
@@ -179,16 +261,16 @@ class NotebookLibrary:
             notebook['name'] = name
         if description is not None:
             notebook['description'] = description
-        if topics is not None:
-            notebook['topics'] = topics
+        if validated_topics is not None:
+            notebook['topics'] = validated_topics
         if content_types is not None:
             notebook['content_types'] = content_types
         if use_cases is not None:
             notebook['use_cases'] = use_cases
         if tags is not None:
             notebook['tags'] = tags
-        if url is not None:
-            notebook['url'] = url
+        if validated_url is not None:
+            notebook['url'] = validated_url
 
         notebook['updated_at'] = datetime.now().isoformat()
 
@@ -306,7 +388,7 @@ class NotebookLibrary:
         }
 
 
-def main():
+def main() -> int:
     """Command-line interface for notebook management"""
     parser = argparse.ArgumentParser(description='Manage NotebookLM library')
 
@@ -318,6 +400,7 @@ def main():
     add_parser.add_argument('--name', required=True, help='Display name')
     add_parser.add_argument('--description', required=True, help='Description')
     add_parser.add_argument('--topics', required=True, help='Comma-separated topics')
+    add_parser.add_argument('--content-types', help='Comma-separated content types')
     add_parser.add_argument('--use-cases', help='Comma-separated use cases')
     add_parser.add_argument('--tags', help='Comma-separated tags')
 
@@ -342,6 +425,8 @@ def main():
     update_parser.add_argument('--name', help='New display name')
     update_parser.add_argument('--description', help='New description')
     update_parser.add_argument('--topics', help='Comma-separated topics (replaces existing)')
+    update_parser.add_argument('--content-types', help='Comma-separated content types (replaces existing)')
+    update_parser.add_argument('--use-cases', help='Comma-separated use cases (replaces existing)')
     update_parser.add_argument('--tags', help='Comma-separated tags (replaces existing)')
     update_parser.add_argument('--url', help='New NotebookLM URL')
 
@@ -353,81 +438,99 @@ def main():
     # Initialize library
     library = NotebookLibrary()
 
-    # Execute command
-    if args.command == 'add':
-        topics = [t.strip() for t in args.topics.split(',')]
-        use_cases = [u.strip() for u in args.use_cases.split(',')] if args.use_cases else None
-        tags = [t.strip() for t in args.tags.split(',')] if args.tags else None
+    try:
+        if args.command == 'add':
+            topics = _parse_csv_list(args.topics) or []
+            content_types = _parse_csv_list(args.content_types)
+            use_cases = _parse_csv_list(args.use_cases)
+            tags = _parse_csv_list(args.tags)
 
-        notebook = library.add_notebook(
-            url=args.url,
-            name=args.name,
-            description=args.description,
-            topics=topics,
-            use_cases=use_cases,
-            tags=tags
-        )
-        print(json.dumps(notebook, indent=2))
+            notebook = library.add_notebook(
+                url=args.url,
+                name=args.name,
+                description=args.description,
+                topics=topics,
+                content_types=content_types,
+                use_cases=use_cases,
+                tags=tags
+            )
+            print(json.dumps(notebook, indent=2))
+            return 0
 
-    elif args.command == 'list':
-        notebooks = library.list_notebooks()
-        if notebooks:
-            print("\n📚 Notebook Library:")
-            for notebook in notebooks:
-                active = " [ACTIVE]" if notebook['id'] == library.active_notebook_id else ""
-                print(f"\n  📓 {notebook['name']}{active}")
-                print(f"     ID: {notebook['id']}")
-                print(f"     Topics: {', '.join(notebook['topics'])}")
-                print(f"     Uses: {notebook['use_count']}")
+        elif args.command == 'list':
+            notebooks = library.list_notebooks()
+            if notebooks:
+                print("\n📚 Notebook Library:")
+                for notebook in notebooks:
+                    active = " [ACTIVE]" if notebook['id'] == library.active_notebook_id else ""
+                    print(f"\n  📓 {notebook['name']}{active}")
+                    print(f"     ID: {notebook['id']}")
+                    print(f"     Topics: {', '.join(notebook['topics'])}")
+                    print(f"     Uses: {notebook['use_count']}")
+            else:
+                print("📚 Library is empty. Add notebooks with: notebook_manager.py add")
+            return 0
+
+        elif args.command == 'search':
+            results = library.search_notebooks(args.query)
+            if results:
+                print(f"\n🔍 Found {len(results)} notebooks:")
+                for notebook in results:
+                    print(f"\n  📓 {notebook['name']} ({notebook['id']})")
+                    print(f"     {notebook['description']}")
+            else:
+                print(f"🔍 No notebooks found for: {args.query}")
+            return 0
+
+        elif args.command == 'activate':
+            notebook = library.select_notebook(args.id)
+            print(f"Now using: {notebook['name']}")
+            return 0
+
+        elif args.command == 'remove':
+            if library.remove_notebook(args.id):
+                print("Notebook removed from library")
+                return 0
+            return 1
+
+        elif args.command == 'update':
+            topics = _parse_csv_list(args.topics)
+            content_types = _parse_csv_list(args.content_types)
+            use_cases = _parse_csv_list(args.use_cases)
+            tags = _parse_csv_list(args.tags)
+            notebook = library.update_notebook(
+                notebook_id=args.id,
+                name=args.name,
+                description=args.description,
+                topics=topics,
+                content_types=content_types,
+                use_cases=use_cases,
+                tags=tags,
+                url=args.url
+            )
+            print(json.dumps(notebook, indent=2))
+            return 0
+
+        elif args.command == 'stats':
+            stats = library.get_stats()
+            print("\n📊 Library Statistics:")
+            print(f"  Total notebooks: {stats['total_notebooks']}")
+            print(f"  Total topics: {stats['total_topics']}")
+            print(f"  Total uses: {stats['total_use_count']}")
+            if stats['active_notebook']:
+                print(f"  Active: {stats['active_notebook']['name']}")
+            if stats['most_used_notebook']:
+                print(f"  Most used: {stats['most_used_notebook']['name']} ({stats['most_used_notebook']['use_count']} uses)")
+            print(f"  Library path: {stats['library_path']}")
+            return 0
+
         else:
-            print("📚 Library is empty. Add notebooks with: notebook_manager.py add")
-
-    elif args.command == 'search':
-        results = library.search_notebooks(args.query)
-        if results:
-            print(f"\n🔍 Found {len(results)} notebooks:")
-            for notebook in results:
-                print(f"\n  📓 {notebook['name']} ({notebook['id']})")
-                print(f"     {notebook['description']}")
-        else:
-            print(f"🔍 No notebooks found for: {args.query}")
-
-    elif args.command == 'activate':
-        notebook = library.select_notebook(args.id)
-        print(f"Now using: {notebook['name']}")
-
-    elif args.command == 'remove':
-        if library.remove_notebook(args.id):
-            print("Notebook removed from library")
-
-    elif args.command == 'update':
-        topics = [t.strip() for t in args.topics.split(',')] if args.topics else None
-        tags = [t.strip() for t in args.tags.split(',')] if args.tags else None
-        notebook = library.update_notebook(
-            notebook_id=args.id,
-            name=args.name,
-            description=args.description,
-            topics=topics,
-            tags=tags,
-            url=args.url
-        )
-        print(json.dumps(notebook, indent=2))
-
-    elif args.command == 'stats':
-        stats = library.get_stats()
-        print("\n📊 Library Statistics:")
-        print(f"  Total notebooks: {stats['total_notebooks']}")
-        print(f"  Total topics: {stats['total_topics']}")
-        print(f"  Total uses: {stats['total_use_count']}")
-        if stats['active_notebook']:
-            print(f"  Active: {stats['active_notebook']['name']}")
-        if stats['most_used_notebook']:
-            print(f"  Most used: {stats['most_used_notebook']['name']} ({stats['most_used_notebook']['use_count']} uses)")
-        print(f"  Library path: {stats['library_path']}")
-
-    else:
-        parser.print_help()
+            parser.print_help()
+            return 1
+    except ValueError as e:
+        print(f"❌ {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

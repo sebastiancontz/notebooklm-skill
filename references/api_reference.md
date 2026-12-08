@@ -2,186 +2,157 @@
 
 Complete API documentation for all NotebookLM skill modules.
 
-## Important: Always Use run.py Wrapper
+## Important: Always Use `run.py` Wrapper
 
-**All commands must use the `run.py` wrapper to ensure proper environment:**
+**All commands should use the `run.py` wrapper to ensure proper environment:**
 
 ```bash
 # ✅ CORRECT:
 python scripts/run.py [script_name].py [arguments]
 
 # ❌ WRONG:
-python scripts/[script_name].py [arguments]  # Will fail without venv!
+python scripts/[script_name].py [arguments]  # Fails without venv for browser scripts!
 ```
 
 ## Core Scripts
 
-### ask_question.py
-Query NotebookLM with automated browser interaction.
+### `ask_question.py`
+Query NotebookLM with automated Chrome interaction via Patchright.
 
 ```bash
-# Basic usage
+# Basic usage (uses active notebook or DEFAULT_NOTEBOOK_ID)
 python scripts/run.py ask_question.py --question "Your question"
 
-# With specific notebook
+# With specific notebook or direct URL
 python scripts/run.py ask_question.py --question "..." --notebook-id notebook-id
-
-# With direct URL
 python scripts/run.py ask_question.py --question "..." --notebook-url "https://..."
 
-# Show browser (debugging)
-python scripts/run.py ask_question.py --question "..." --show-browser
+# Single-session batching (reuses one Chrome instance & page)
+python scripts/run.py ask_question.py --question "Q1" --question "Q2" --no-reminder --json
+python scripts/run.py ask_question.py --questions-file questions.json --json
 
-# Show capture diagnostics
-python scripts/run.py ask_question.py --question "..." --debug
+# Debugging
+python scripts/run.py ask_question.py --question "..." --show-browser --debug
 ```
 
 **Parameters:**
-- `--question` (required): Question to ask
+- `--question` (repeatable): Question to ask
+- `--questions-file`: Path to a JSON array of strings or newline-delimited text file
 - `--notebook-id`: Use notebook from library
 - `--notebook-url`: Use URL directly
 - `--show-browser`: Make browser visible
-- `--debug`: Show detailed DOM capture diagnostics
+- `--debug`: Show detailed DOM capture diagnostics on `stderr`
+- `--json`: Output structured JSON (`{question, answer, status, notebook_url}` or array for batch) to `stdout`
+- `--no-reminder`: Omit the follow-up prompt reminder
 
-**Returns:** Answer text with follow-up prompt appended
+**Returns:** Clean answer text (preserving paragraphs, lists, and code blocks) on `stdout`; diagnostics and errors go to `stderr`. Exit code is `0` when all questions succeed, `1` otherwise.
 
-### notebook_manager.py
-Manage notebook library with CRUD operations.
+### `notebook_manager.py`
+Manage notebook library with atomic JSON persistence.
 
 ```bash
 # Smart Add (discover content first)
 python scripts/run.py ask_question.py --question "What is the content of this notebook? What topics are covered? Provide a complete overview briefly and concisely" --notebook-url "[URL]"
-# Then add with discovered info
 python scripts/run.py notebook_manager.py add \
-  --url "https://notebooklm.google.com/notebook/..." \
+  --url "https://notebook.google.com/notebook/..." \
   --name "Name" \
   --description "Description" \
   --topics "topic1,topic2"
 
-# Direct add (when you know the content)
+# Direct add
 python scripts/run.py notebook_manager.py add \
   --url "https://notebooklm.google.com/notebook/..." \
   --name "Name" \
   --description "What it contains" \
-  --topics "topic1,topic2"
+  --topics "topic1,topic2" \
+  --content-types "docs,pdfs" \
+  --use-cases "debugging,architecture" \
+  --tags "reference"
 
-# List notebooks
+# List, search, activate, update, remove, stats
 python scripts/run.py notebook_manager.py list
-
-# Search notebooks
 python scripts/run.py notebook_manager.py search --query "keyword"
-
-# Activate notebook
 python scripts/run.py notebook_manager.py activate --id notebook-id
-
-# Remove notebook
 python scripts/run.py notebook_manager.py remove --id notebook-id
-
-# Update metadata
-python scripts/run.py notebook_manager.py update --id notebook-id --name "New name"
-
-# Show statistics
+python scripts/run.py notebook_manager.py update --id notebook-id --name "New name" --use-cases "testing"
 python scripts/run.py notebook_manager.py stats
 ```
 
 **Commands:**
-- `add`: Add notebook (requires --url, --name, --topics)
+- `add`: Add notebook (requires `--url`, `--name`, `--description`, `--topics`)
 - `list`: Show all notebooks
 - `search`: Find notebooks by keyword
 - `activate`: Set default notebook
-- `remove`: Delete from library
-- `update`: Update notebook metadata
+- `remove`: Delete from library (exits `1` if ID not found)
+- `update`: Update notebook metadata (`--name`, `--description`, `--topics`, `--content-types`, `--use-cases`, `--tags`, `--url`)
 - `stats`: Display library statistics
 
-### auth_manager.py
+### `auth_manager.py`
 Handle Google authentication and browser state.
 
 ```bash
-# Setup (browser visible for login)
-python scripts/run.py auth_manager.py setup
-
-# Check status
-python scripts/run.py auth_manager.py status
-python scripts/run.py auth_manager.py status --validate
-
-# Re-authenticate
-python scripts/run.py auth_manager.py reauth
-
-# Clear authentication
+python scripts/run.py auth_manager.py setup [--headless] [--timeout 10]
+python scripts/run.py auth_manager.py status [--validate]
+python scripts/run.py auth_manager.py validate
+python scripts/run.py auth_manager.py reauth [--timeout 10]
 python scripts/run.py auth_manager.py clear
 ```
 
 **Commands:**
-- `setup`: Initial authentication (browser MUST be visible)
-- `status`: Check if authenticated
-- `status --validate`: Live-check stored auth against NotebookLM
+- `setup`: Initial authentication (browser visible by default)
+- `status`: Check local auth metadata; `--validate` performs live verification (exits `1` if invalid)
+- `validate`: Live-check stored auth against NotebookLM (exits `1` if invalid)
 - `reauth`: Clear and re-setup
 - `clear`: Remove all auth data
 
-### cleanup_manager.py
-Clean skill data with preservation options.
+### `cleanup_manager.py`
+Clean skill data with preservation options (`.venv` is never touched).
 
 ```bash
-# Preview cleanup
-python scripts/run.py cleanup_manager.py
-
-# Execute cleanup
-python scripts/run.py cleanup_manager.py --confirm
-
-# Keep library
-python scripts/run.py cleanup_manager.py --confirm --preserve-library
-
-# Force without prompt
-python scripts/run.py cleanup_manager.py --confirm --force
+python scripts/run.py cleanup_manager.py                              # Preview cleanup
+python scripts/run.py cleanup_manager.py --confirm                    # Execute cleanup
+python scripts/run.py cleanup_manager.py --confirm --preserve-library # Keep library.json
+python scripts/run.py cleanup_manager.py --confirm --force            # Skip confirmation prompt
 ```
 
-**Options:**
-- `--confirm`: Actually perform cleanup
-- `--preserve-library`: Keep notebook library
-- `--force`: Skip confirmation prompt
-
-### run.py
-Script wrapper that handles environment setup.
+### `run.py`
+Script wrapper that validates script names against an allowlist and manages `.venv`.
 
 ```bash
-# Usage
 python scripts/run.py [script_name].py [arguments]
 python scripts/run.py --repair
-
-# Examples
-python scripts/run.py auth_manager.py status
-python scripts/run.py ask_question.py --question "..."
 ```
 
-**Automatic actions:**
-1. Creates `.venv` if missing
-2. Installs dependencies
-3. Repairs missing core dependencies in an existing `.venv`
-4. Activates environment
-5. Executes target script
+**Behavior:**
+1. Pure-stdlib scripts (`notebook_manager.py`, `cleanup_manager.py`) run immediately without creating `.venv` if it doesn't exist yet.
+2. Browser scripts check `.venv/.deps-stamp` in O(1), creating or repairing `.venv` and Chrome only when needed.
 
 ## Python API Usage
 
-### Using subprocess with run.py
+### Using subprocess with `run.py`
 
 ```python
-import subprocess
 import json
+import subprocess
 
-# Always use run.py wrapper
 result = subprocess.run([
     "python", "scripts/run.py", "ask_question.py",
     "--question", "Your question",
-    "--notebook-id", "notebook-id"
+    "--notebook-id", "notebook-id",
+    "--no-reminder",
+    "--json",
 ], capture_output=True, text=True)
 
-answer = result.stdout
+if result.returncode == 0:
+    payload = json.loads(result.stdout)
+    answer = payload["answer"]
+else:
+    print("Error:", result.stderr)
 ```
 
-### Direct imports (after venv exists)
+### Direct imports (after `.venv` exists)
 
 ```python
-# Only works if venv is already created and activated
 from notebook_manager import NotebookLibrary
 from auth_manager import AuthManager
 
@@ -194,14 +165,13 @@ is_auth = auth.is_authenticated()
 
 ## Data Storage
 
-Location: `~/.claude/skills/notebooklm/data/`
+Location: `data/` inside the skill directory:
 
 ```
 data/
 ├── library.json       # Notebook metadata
-├── auth_info.json     # Auth status
-└── browser_state/     # Browser cookies
-    └── state.json
+├── auth_info.json     # Auth metadata
+└── browser_state/     # Browser profile, lock, and state.json
 ```
 
 **Security:** Protected by `.gitignore`, never commit.
@@ -211,109 +181,59 @@ data/
 Optional `.env` file configuration:
 
 ```env
-HEADLESS=false           # Browser visibility
-SHOW_BROWSER=false       # Default display
-DEFAULT_NOTEBOOK_ID=     # Default notebook (must exist in library; fails explicitly if not)
-NOTEBOOKLM_DEBUG=1       # Detailed diagnostics
+HEADLESS=true                  # Default headless mode
+SHOW_BROWSER=false             # Default browser display
+DEFAULT_NOTEBOOK_ID=           # Default notebook (must exist in library; fails explicitly if not)
+NOTEBOOKLM_DEBUG=0             # Detailed diagnostics on stderr
+LOGIN_TIMEOUT_MINUTES=10       # Auth login timeout
+QUERY_TIMEOUT_SECONDS=300      # Per-question answer timeout
+PAGE_LOAD_TIMEOUT=30000        # Navigation timeout in ms
+NOTEBOOKLM_USER_AGENT=         # Optional User-Agent override (native Chrome UA used if empty)
+NOTEBOOKLM_NO_SANDBOX=0        # Enable --no-sandbox (auto-enabled when running as root)
 ```
 
-## Error Handling
+## Batch Processing & Concurrency
 
-Common patterns:
-
-```python
-# Using run.py prevents most errors
-result = subprocess.run([
-    "python", "scripts/run.py", "ask_question.py",
-    "--question", "Question"
-], capture_output=True, text=True)
-
-if result.returncode != 0:
-    error = result.stderr
-    if "rate limit" in error.lower():
-        # Wait or switch accounts
-        pass
-    elif "not authenticated" in error.lower():
-        # Run auth setup
-        subprocess.run(["python", "scripts/run.py", "auth_manager.py", "setup"])
-```
-
-## Rate Limits
-
-Free Google accounts: 50 queries/day
-
-Solutions:
-1. Wait for reset (midnight PST)
-2. Switch accounts with `reauth`
-3. Use multiple Google accounts
-
-## Advanced Patterns
-
-### Parallel Queries
+Because `BrowserFactory.session()` acquires a file lock on `data/browser_state/.profile.lock` to protect Chrome's persistent profile, do **not** run parallel threads/processes against the same profile expecting concurrent execution. Instead, pass multiple questions to a single session:
 
 ```python
-import concurrent.futures
+import json
 import subprocess
 
-def query(question, notebook_id):
-    result = subprocess.run([
-        "python", "scripts/run.py", "ask_question.py",
-        "--question", question,
-        "--notebook-id", notebook_id
-    ], capture_output=True, text=True)
-    return result.stdout
+result = subprocess.run([
+    "python", "scripts/run.py", "ask_question.py",
+    "--question", "First question",
+    "--question", "Second question",
+    "--notebook-id", "my-notebook",
+    "--no-reminder",
+    "--json",
+], capture_output=True, text=True)
 
-# Run multiple queries simultaneously
-with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-    futures = [
-        executor.submit(query, q, nb)
-        for q, nb in zip(questions, notebooks)
-    ]
-    results = [f.result() for f in futures]
-```
-
-### Batch Processing
-
-```python
-def batch_research(questions, notebook_id):
-    results = []
-    for question in questions:
-        result = subprocess.run([
-            "python", "scripts/run.py", "ask_question.py",
-            "--question", question,
-            "--notebook-id", notebook_id
-        ], capture_output=True, text=True)
-        results.append(result.stdout)
-        time.sleep(2)  # Avoid rate limits
-    return results
+answers = json.loads(result.stdout)
 ```
 
 ## Module Classes
 
-### NotebookLibrary
-- `add_notebook(url, name, topics)`
+### `NotebookLibrary` (`scripts/notebook_manager.py`)
+- `add_notebook(url, name, description, topics, content_types=None, use_cases=None, tags=None)`
+- `update_notebook(notebook_id, name=None, description=None, topics=None, content_types=None, use_cases=None, tags=None, url=None)`
 - `list_notebooks()`
 - `search_notebooks(query)`
 - `get_notebook(notebook_id)`
-- `activate_notebook(notebook_id)`
+- `select_notebook(notebook_id)`
+- `get_active_notebook()`
 - `remove_notebook(notebook_id)`
+- `increment_use_count(notebook_id)`
+- `get_stats()`
 
-### AuthManager
+### `AuthManager` (`scripts/auth_manager.py`)
 - `is_authenticated()`
-- `setup_auth(headless=False)`
+- `setup_auth(headless=False, timeout_minutes=LOGIN_TIMEOUT_MINUTES)`
 - `get_auth_info()`
 - `clear_auth()`
+- `re_auth(headless=False, timeout_minutes=LOGIN_TIMEOUT_MINUTES)`
 - `validate_auth()`
 
-### BrowserSession (internal)
-- Handles browser automation
-- Manages stealth behavior
-- Not intended for direct use
-
-## Best Practices
-
-1. **Always use run.py** - Ensures environment
-2. **Check auth first** - Before operations
-3. **Handle rate limits** - Implement retries
-4. **Include context** - Questions are independent
-5. **Clean sessions** - Use cleanup_manager
+### `BrowserFactory` & `StealthUtils` (`scripts/browser_utils.py`)
+- `BrowserFactory.session(headless=True, ...)` — Context manager handling profile lock, Playwright lifecycle, and cookie injection
+- `StealthUtils.human_type(page, selector, text, timeout=30.0)` — Sets Angular textarea value and verifies `ng-dirty` state

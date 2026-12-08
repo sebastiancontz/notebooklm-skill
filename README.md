@@ -161,13 +161,18 @@ This is a **Claude Code Skill** - a local folder containing instructions and scr
 
 ```
 ~/.claude/skills/notebooklm/
-├── SKILL.md              # Instructions for Claude
-├── scripts/              # Python automation scripts
-│   ├── ask_question.py   # Query NotebookLM
-│   ├── notebook_manager.py # Library management
-│   └── auth_manager.py   # Google authentication
-├── .venv/                # Isolated Python environment (auto-created)
-└── data/                 # Local notebook library
+├── SKILL.md                  # Instructions for Claude
+├── scripts/                  # Python automation scripts
+│   ├── run.py                # Unified venv & script runner
+│   ├── ask_question.py       # Single & batch NotebookLM queries
+│   ├── notebook_manager.py   # Library management
+│   ├── auth_manager.py       # Google authentication
+│   ├── cleanup_manager.py    # Data cleanup
+│   ├── setup_environment.py  # .venv & Chrome installer
+│   ├── browser_utils.py      # Profile lock, session lifecycle & Angular input
+│   └── config.py             # Paths, selectors, env-configured timeouts
+├── .venv/                    # Isolated Python environment (auto-created for browser scripts)
+└── data/                     # Local notebook library & browser state
 ```
 
 When you mention NotebookLM or send a notebook URL, Claude:
@@ -196,8 +201,8 @@ One-time Google login, then authentication persists across sessions.
 ### **Self-Contained**
 Everything runs in the skill folder with an isolated Python environment. No global installations.
 
-### **Human-Like Automation**
-Uses realistic typing speeds and interaction patterns to avoid detection.
+### **Angular-Compatible Input & Batch Queries**
+Injects queries reliably into NotebookLM's Angular editor with state verification (`ng-dirty`), preserves multiline markdown/code blocks in answers, and supports single-session batching (`--question` repeated or `--questions-file`) plus `--json` output.
 
 ---
 
@@ -249,8 +254,8 @@ Uses realistic typing speeds and interaction patterns to avoid detection.
 ### Core Technology
 - **Patchright**: Browser automation library (Playwright-based)
 - Python browser helpers must import from `patchright.sync_api`, not `playwright.sync_api`
-- **Python**: Implementation language for this skill
-- **Stealth techniques**: Human-like typing and interaction patterns
+- **Python 3.9+**: Implementation language for this skill
+- **Native Chrome fingerprint**: Uses real Chrome's native `User-Agent` and `Client Hints` (with optional `NOTEBOOKLM_USER_AGENT` override) plus file-locked profile access
 
 Note: The MCP server uses the same Patchright library but via TypeScript/npm ecosystem.
 

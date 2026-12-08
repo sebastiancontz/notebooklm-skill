@@ -4,16 +4,16 @@
 
 | Error | Solution |
 |-------|----------|
-| ModuleNotFoundError | Use `python scripts/run.py [script].py` |
-| Authentication failed | Browser must be visible for setup |
-| Browser crash | `python scripts/run.py cleanup_manager.py --confirm --preserve-library` |
-| Rate limit hit | Wait 1 hour or switch accounts |
+| `ModuleNotFoundError` | Use `python scripts/run.py [script].py` |
+| Authentication failed / expired | Run `python scripts/run.py auth_manager.py reauth` (visible browser) |
+| Browser crash or profile lock timeout | `python scripts/run.py cleanup_manager.py --confirm --preserve-library` |
+| Rate limit hit (50/day) | Wait for reset or switch Google accounts (`reauth`) |
 | Notebook not found | `python scripts/run.py notebook_manager.py list` |
-| Script not working | Always use run.py wrapper |
+| Dependency issues | `python scripts/run.py --repair` |
 
-## Critical: Always Use run.py
+## Critical: Always Use `run.py`
 
-Most issues are solved by using the run.py wrapper:
+Most environment issues are solved by using the `run.py` wrapper:
 
 ```bash
 # ✅ CORRECT - Always:
@@ -21,7 +21,7 @@ python scripts/run.py auth_manager.py status
 python scripts/run.py ask_question.py --question "..."
 
 # ❌ WRONG - Never:
-python scripts/auth_manager.py status  # ModuleNotFoundError!
+python scripts/auth_manager.py status  # ModuleNotFoundError without active .venv!
 ```
 
 ## Common Issues and Solutions
@@ -30,59 +30,40 @@ python scripts/auth_manager.py status  # ModuleNotFoundError!
 
 #### Not authenticated error
 ```
-Error: Not authenticated. Please run auth setup first.
+⚠️ Not authenticated. Run: python scripts/run.py auth_manager.py setup
 ```
 
 **Solution:**
 ```bash
-# Check status
-python scripts/run.py auth_manager.py status
-
-# Setup authentication (browser MUST be visible!)
+python scripts/run.py auth_manager.py status --validate
 python scripts/run.py auth_manager.py setup
-# User must manually log in to Google
-
-# If setup fails, try re-authentication
-python scripts/run.py auth_manager.py reauth
+# Log in manually in the Chrome window that opens
 ```
 
 #### Authentication expires frequently
 **Solution:**
 ```bash
-# Clear old authentication
 python scripts/run.py cleanup_manager.py --confirm --preserve-library
-
-# Fresh authentication setup
 python scripts/run.py auth_manager.py setup --timeout 15
-
-# Use persistent browser profile
-export PERSIST_AUTH=true
 ```
 
 #### Google blocks automated login
 **Solution:**
-1. Use dedicated Google account for automation
-2. Enable "Less secure app access" if available
-3. ALWAYS use visible browser:
-```bash
-python scripts/run.py auth_manager.py setup
-# Browser MUST be visible - user logs in manually
-# NO headless parameter exists - use --show-browser for debugging
-```
+1. Use a dedicated Google account for automation.
+2. Always use the default visible browser for `setup` / `reauth` (do not pass `--headless` during interactive login):
+   ```bash
+   python scripts/run.py auth_manager.py setup
+   ```
 
 ### Browser Issues
 
-#### Browser crashes or hangs
-```
-TimeoutError: Waiting for selector failed
-```
-
+#### Browser crashes, hangs, or profile lock timeout
 **Solution:**
 ```bash
-# Kill hanging processes
+# Kill hanging Chrome processes if any remain
 pkill -f chrome
 
-# Clean browser state
+# Clean browser state (preserves library.json)
 python scripts/run.py cleanup_manager.py --confirm --preserve-library
 
 # Re-authenticate
@@ -92,284 +73,106 @@ python scripts/run.py auth_manager.py reauth
 #### Browser not found error
 **Solution:**
 ```bash
-# Install Chrome via run.py (automatic)
-python scripts/run.py auth_manager.py status
-# run.py will install Chrome automatically
-
-# Or manual install if needed
-cd ~/.claude/skills/notebooklm
-source .venv/bin/activate
-python -m patchright install chrome
+# Repair environment and reinstall Chrome
+python scripts/run.py --repair
 ```
 
 ### Rate Limiting
 
-#### Rate limit exceeded (50 queries/day)
+#### Rate limit exceeded (50 queries/day on free accounts)
 **Solutions:**
-
-**Option 1: Wait**
-```bash
-# Check when limit resets (usually midnight PST)
-date -d "tomorrow 00:00 PST"
-```
-
-**Option 2: Switch accounts**
-```bash
-# Clear current auth
-python scripts/run.py auth_manager.py clear
-
-# Login with different account
-python scripts/run.py auth_manager.py setup
-```
-
-**Option 3: Rotate accounts**
-```python
-# Use multiple accounts
-accounts = ["account1", "account2"]
-for account in accounts:
-    # Switch account on rate limit
-    subprocess.run(["python", "scripts/run.py", "auth_manager.py", "reauth"])
-```
+1. Wait for daily quota reset (midnight PST).
+2. Switch Google accounts:
+   ```bash
+   python scripts/run.py auth_manager.py reauth
+   ```
 
 ### Notebook Access Issues
 
 #### Notebook not found
-**Solution:**
 ```bash
-# List all notebooks
 python scripts/run.py notebook_manager.py list
-
-# Search for notebook
 python scripts/run.py notebook_manager.py search --query "keyword"
 
-# Add notebook if missing
 python scripts/run.py notebook_manager.py add \
-  --url "https://notebooklm.google.com/..." \
+  --url "https://notebook.google.com/notebook/..." \
   --name "Name" \
-  --topics "topics"
+  --description "What this notebook contains" \
+  --topics "topic1,topic2"
 ```
 
-#### Access denied to notebook
-**Solution:**
-1. Check if notebook is still shared publicly
-2. Re-add notebook with updated URL
-3. Verify correct Google account is used
-
 #### Wrong notebook being used
-**Solution:**
 ```bash
-# Check active notebook
-python scripts/run.py notebook_manager.py list | grep "active"
-
-# Activate correct notebook
+python scripts/run.py notebook_manager.py list | grep "\[ACTIVE\]"
 python scripts/run.py notebook_manager.py activate --id correct-id
 ```
 
 ### Virtual Environment Issues
 
-#### ModuleNotFoundError
-```
-ModuleNotFoundError: No module named 'patchright'
-```
-
-**Solution:**
+#### Corrupted `.venv` or missing packages
 ```bash
-# ALWAYS use run.py - it handles venv automatically!
-python scripts/run.py [any_script].py
-
-# run.py will:
-# 1. Create .venv if missing
-# 2. Install dependencies
-# 3. Run the script
+python scripts/run.py --repair
 ```
 
-#### Wrong Python version
-**Solution:**
+#### Wrong Python version (needs 3.9+)
 ```bash
-# Check Python version (needs 3.8+)
-python --version
-
-# If wrong version, specify correct Python
-python3.8 scripts/run.py auth_manager.py status
+python3 --version
+python3 scripts/run.py auth_manager.py status
 ```
 
-### Network Issues
+### Network & Timeout Issues
 
-#### Connection timeouts
-**Solution:**
+#### Connection or slow-answer timeouts
 ```bash
-# Increase timeout
-export TIMEOUT_SECONDS=60
-
-# Check connectivity
-ping notebooklm.google.com
-
-# Use proxy if needed
-export HTTP_PROXY=http://proxy:port
-export HTTPS_PROXY=http://proxy:port
+export QUERY_TIMEOUT_SECONDS=420
+export PAGE_LOAD_TIMEOUT=60000
+export LOGIN_TIMEOUT_MINUTES=15
 ```
 
 ### Data Issues
 
 #### Corrupted notebook library
-```
-JSON decode error when listing notebooks
-```
-
-**Solution:**
+`NotebookLibrary` resets cleanly if `library.json` is unreadable, or you can restore/re-add:
 ```bash
-# Backup current library
-cp ~/.claude/skills/notebooklm/data/library.json library.backup.json
-
-# Reset library
-rm ~/.claude/skills/notebooklm/data/library.json
-
-# Re-add notebooks
-python scripts/run.py notebook_manager.py add --url ... --name ...
+cp data/library.json library.backup.json
+rm data/library.json
+python scripts/run.py notebook_manager.py add --url ... --name ... --description ... --topics ...
 ```
 
 #### Disk space full
-**Solution:**
 ```bash
-# Check disk usage
-df -h ~/.claude/skills/notebooklm/data/
-
-# Clean up
 python scripts/run.py cleanup_manager.py --confirm --preserve-library
 ```
 
 ## Debugging Techniques
 
-### Enable verbose logging
+### Enable verbose capture diagnostics
 ```bash
-export DEBUG=true
-export LOG_LEVEL=DEBUG
-python scripts/run.py ask_question.py --question "Test" --show-browser
+export NOTEBOOKLM_DEBUG=1
+python scripts/run.py ask_question.py --question "Test" --show-browser --debug
 ```
 
 ### Test individual components
 ```bash
-# Test authentication
-python scripts/run.py auth_manager.py status
-
-# Test notebook access
+python scripts/run.py auth_manager.py status --validate
 python scripts/run.py notebook_manager.py list
-
-# Test browser launch
-python scripts/run.py ask_question.py --question "test" --show-browser
-```
-
-### Save screenshots on error
-Add to scripts for debugging:
-```python
-try:
-    # Your code
-except Exception as e:
-    page.screenshot(path=f"error_{timestamp}.png")
-    raise e
+python scripts/run.py ask_question.py --question "test" --show-browser --debug
 ```
 
 ## Recovery Procedures
 
 ### Complete reset
 ```bash
-#!/bin/bash
-# Kill processes
 pkill -f chrome
-
-# Backup library if exists
-if [ -f ~/.claude/skills/notebooklm/data/library.json ]; then
-    cp ~/.claude/skills/notebooklm/data/library.json ~/library.backup.json
-fi
-
-# Clean everything
-cd ~/.claude/skills/notebooklm
+cp data/library.json ~/library.backup.json 2>/dev/null || true
 python scripts/run.py cleanup_manager.py --confirm --force
-
-# Remove venv
 rm -rf .venv
-
-# Reinstall (run.py will handle this)
 python scripts/run.py auth_manager.py setup
-
-# Restore library if backup exists
-if [ -f ~/library.backup.json ]; then
-    mkdir -p ~/.claude/skills/notebooklm/data/
-    cp ~/library.backup.json ~/.claude/skills/notebooklm/data/library.json
-fi
+mkdir -p data && mv ~/library.backup.json data/library.json 2>/dev/null || true
 ```
 
 ### Partial recovery (keep data)
 ```bash
-# Keep auth and library, fix execution
-cd ~/.claude/skills/notebooklm
 rm -rf .venv
-
-# run.py will recreate venv automatically
-python scripts/run.py auth_manager.py status
+python scripts/run.py --repair
 ```
-
-## Error Messages Reference
-
-### Authentication Errors
-| Error | Cause | Solution |
-|-------|-------|----------|
-| Not authenticated | No valid auth | `run.py auth_manager.py setup` |
-| Authentication expired | Session old | `run.py auth_manager.py reauth` |
-| Invalid credentials | Wrong account | Check Google account |
-| 2FA required | Security challenge | Complete in visible browser |
-
-### Browser Errors
-| Error | Cause | Solution |
-|-------|-------|----------|
-| Browser not found | Chrome missing | Use `python scripts/run.py --repair` |
-| Connection refused | Browser crashed | Kill processes, restart |
-| Timeout waiting | Page slow | Increase timeout |
-| Context closed | Browser terminated | Check logs for crashes |
-
-### Notebook Errors
-| Error | Cause | Solution |
-|-------|-------|----------|
-| Notebook not found | Invalid ID | `run.py notebook_manager.py list` |
-| Access denied | Not shared | Re-share in NotebookLM |
-| Invalid URL | Wrong format | Use full NotebookLM URL |
-| No active notebook | None selected | `run.py notebook_manager.py activate` |
-
-## Prevention Tips
-
-1. **Always use run.py** - Prevents 90% of issues
-2. **Regular maintenance** - Clear browser state weekly
-3. **Monitor queries** - Track daily count to avoid limits
-4. **Backup library** - Export notebook list regularly
-5. **Use dedicated account** - Separate Google account for automation
-
-## Getting Help
-
-### Diagnostic information to collect
-```bash
-# System info
-python --version
-cd ~/.claude/skills/notebooklm
-ls -la
-
-# Skill status
-python scripts/run.py auth_manager.py status
-python scripts/run.py notebook_manager.py list | head -5
-
-# Check data directory
-ls -la ~/.claude/skills/notebooklm/data/
-```
-
-### Common questions
-
-**Q: Why doesn't this work in Claude web UI?**
-A: Web UI has no network access. Use local Claude Code.
-
-**Q: Can I use multiple Google accounts?**
-A: Yes, use `run.py auth_manager.py reauth` to switch.
-
-**Q: How to increase rate limit?**
-A: Use multiple accounts or upgrade to Google Workspace.
-
-**Q: Is this safe for my Google account?**
-A: Use dedicated account for automation. Only accesses NotebookLM.

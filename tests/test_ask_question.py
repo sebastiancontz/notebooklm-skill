@@ -1,16 +1,21 @@
-import unittest
 from collections import Counter
+from pathlib import Path
+import tempfile
+import unittest
 
 from scripts.ask_question import (
     ANSWER_SETTLE_SECONDS,
     ANSWER_STALL_FALLBACK_SECONDS,
     HISTORY_EMPTY_GRACE_SECONDS,
     HISTORY_QUIET_SECONDS,
+    clean_answer_text,
     completed_answer,
     completion_reason,
+    count_turn_parts,
     find_current_turn,
     format_submit_diagnostics,
     history_is_settled,
+    load_questions_from_file,
     normalize_text,
 )
 from scripts.config import NOTEBOOKLM_AUTHENTICATED_URL_PATTERN, NOTEBOOKLM_URL_PATTERN
@@ -185,14 +190,59 @@ class CompletedAnswerTests(unittest.TestCase):
                 "answer": "Thoughts expand_more\nComplete answer body.",
                 "is_complete": True,
             }),
-            "Thoughts expand_more Complete answer body.",
+            "Thoughts expand_more\nComplete answer body.",
         )
+
+    def test_preserves_multiline_formatting_and_code_blocks(self):
+        raw = "Intro line.\r\n\r\n\r\n- Item 1  \n- Item 2\n\n```python\nprint('hi')\n```\n"
+        self.assertEqual(
+            completed_answer({"answer": raw, "is_complete": True}),
+            "Intro line.\n\n- Item 1\n- Item 2\n\n```python\nprint('hi')\n```",
+        )
+        self.assertEqual(clean_answer_text("  line 1  \r\n\r\n\r\n\r\nline 2  "), "line 1\n\nline 2")
+
+    def test_count_turn_parts_supports_has_answer_flag(self):
+        turns = [
+            {"prompt": "Q1", "answer": "", "has_answer": True},
+            {"prompt": "Q2", "answer": "A2", "has_answer": True},
+            {"prompt": "Q3", "answer": "", "has_answer": False},
+        ]
+        self.assertEqual(count_turn_parts(turns), (3, 2))
 
     def test_rejects_stable_but_incomplete_body(self):
         self.assertIsNone(completed_answer({
             "answer": "OBJETIVO-PASO: Paso 2, debido a que el objetivo declara evaluar el",
             "is_complete": False,
         }))
+
+
+class QuestionsFileTests(unittest.TestCase):
+    def test_loads_plain_lines_and_ignores_blank_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "questions.txt"
+            path.write_text("\nFirst question?\n\n  Second question?  \n", encoding="utf-8")
+            self.assertEqual(
+                load_questions_from_file(path),
+                ["First question?", "Second question?"],
+            )
+
+    def test_loads_json_array_of_questions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "questions.json"
+            path.write_text('["Q1", "  Q2  ", ""]', encoding="utf-8")
+            self.assertEqual(load_questions_from_file(path), ["Q1", "Q2"])
+
+    def test_rejects_empty_or_invalid_questions_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_path = Path(tmp) / "empty.txt"
+            empty_path.write_text("   \n\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_questions_from_file(empty_path)
+
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("[1, 2]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_questions_from_file(bad_json)
 
 
 class SubmitDiagnosticsTests(unittest.TestCase):
