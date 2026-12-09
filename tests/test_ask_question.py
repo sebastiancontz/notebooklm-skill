@@ -1,7 +1,11 @@
 from collections import Counter
+import io
+import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.ask_question import (
     ANSWER_SETTLE_SECONDS,
@@ -12,10 +16,12 @@ from scripts.ask_question import (
     completed_answer,
     completion_reason,
     count_turn_parts,
+    extract_answer_text_from_html,
     find_current_turn,
     format_submit_diagnostics,
     history_is_settled,
     load_questions_from_file,
+    main as ask_main,
     normalize_text,
 )
 from scripts.config import NOTEBOOKLM_AUTHENTICATED_URL_PATTERN, NOTEBOOKLM_URL_PATTERN
@@ -280,6 +286,171 @@ class SubmitDiagnosticsTests(unittest.TestCase):
         self.assertIn("Angular no registró", report)
         self.assertIn("alcanzó el maxlength real", report)
         self.assertIn("Aviso visible: Maximum length reached", report)
+
+
+class AnswerHtmlExtractionTests(unittest.TestCase):
+    REAL_TURN_HTML = """
+    <labs-tailwind-doc-viewer>
+      <element-list-renderer>
+        <thinking-chain-view>
+          <div class="thinking-chain thinking-chain--collapsed">
+            <button type="button" class="thinking-chain__header" aria-expanded="false">
+              <div class="thinking-chain__title-wrapper">
+                <span class="thinking-chain__title"> Thoughts </span>
+              </div>
+              <span class="thinking-chain__expand-btn">
+                <mat-icon class="mat-icon google-symbols">expand_more</mat-icon>
+              </span>
+            </button>
+          </div>
+        </thinking-chain-view>
+        <labs-tailwind-structural-element-view-v2>
+          <paragraph-element-view>
+            <div dir="auto" class="paragraph normal">
+              <span>El </span><b>sobreajuste (</b><b class="italic">overfitting</b><b>)</b>
+              <span> ocurre cuando un modelo sigue demasiado de cerca el ruido aleatorio de entrenamiento que no existe en el resto de la población</span>
+              <span><button data-testid="citation-marker" class="citation-marker"><span aria-label="1: ISLP.pdf">1</span></button></span>
+              <span><button class="citation-marker"><mat-icon class="mat-icon google-symbols">more_horiz</mat-icon></button></span>
+              <span>. Como resultado, falla en datos nuevos</span>
+              <span><button data-testid="citation-marker" class="citation-marker"><span>2</span></button></span>
+              <span><button class="citation-marker"><mat-icon class="mat-icon google-symbols">more_horiz</mat-icon></button></span>
+              <span>.</span>
+            </div>
+          </paragraph-element-view>
+        </labs-tailwind-structural-element-view-v2>
+      </element-list-renderer>
+    </labs-tailwind-doc-viewer>
+    """
+
+    def test_strips_thinking_panel_material_icons_and_citation_chips_without_breaking_sentences(self):
+        extracted = extract_answer_text_from_html(self.REAL_TURN_HTML)
+        self.assertEqual(
+            extracted,
+            "El sobreajuste (overfitting) ocurre cuando un modelo sigue demasiado de cerca el ruido "
+            "aleatorio de entrenamiento que no existe en el resto de la población. Como resultado, "
+            "falla en datos nuevos.",
+        )
+        self.assertNotIn("Thoughts", extracted)
+        self.assertNotIn("expand_more", extracted)
+        self.assertNotIn("more_horiz", extracted)
+
+    def test_preserves_legitimate_words_and_numbers_in_answer_prose(self):
+        html = """
+        <thinking-chain-view>
+          <div class="thinking-chain">
+            <button><span> Thoughts </span><mat-icon>expand_more</mat-icon></button>
+          </div>
+        </thinking-chain-view>
+        <div class="paragraph normal">
+          <span>El capítulo 1 y el capítulo 2 explican Thoughts en </span>
+          <code>expand_more</code>
+          <span> como términos reales</span>
+          <button data-testid="citation-marker" class="citation-marker"><span>3</span></button>
+          <span>.</span>
+        </div>
+        """
+        extracted = extract_answer_text_from_html(html)
+        self.assertEqual(
+            extracted,
+            "El capítulo 1 y el capítulo 2 explican Thoughts en `expand_more` como términos reales.",
+        )
+
+    def test_preserves_headings_lists_code_blocks_and_tables(self):
+        html = """
+        <thinking-chain-view>
+          <button><span>Thoughts</span><mat-icon>expand_more</mat-icon></button>
+        </thinking-chain-view>
+        <div class="paragraph heading3" role="heading" aria-level="3">Resumen técnico</div>
+        <ul>
+          <li class="paragraph list-item normal"><b>Punto 1</b><span>: detalle</span><button class="citation-marker"><span>1</span></button></li>
+          <li class="paragraph list-item normal"><span>Punto 2</span></li>
+        </ul>
+        <ol>
+          <li class="paragraph list-item normal"><span>Paso A</span></li>
+          <li class="paragraph list-item normal"><span>Paso B</span></li>
+        </ol>
+        <pre><button class="copy-btn"><mat-icon>copy</mat-icon></button><code>def fit(x):
+    return x * 2</code></pre>
+        <table>
+          <tr><th>Modelo</th><th>Sesgo</th></tr>
+          <tr><td>Lineal</td><td>Alto</td></tr>
+        </table>
+        """
+        extracted = extract_answer_text_from_html(html)
+        self.assertEqual(
+            extracted,
+            "Resumen técnico\n\n"
+            "- Punto 1: detalle\n"
+            "- Punto 2\n\n"
+            "1. Paso A\n"
+            "2. Paso B\n\n"
+            "```\n"
+            "def fit(x):\n"
+            "    return x * 2\n"
+            "```\n\n"
+            "Modelo | Sesgo\n"
+            "Lineal | Alto",
+        )
+
+    def test_thinking_only_html_returns_empty_and_incomplete_returns_none(self):
+        only_thinking = (
+            "<thinking-chain-view><div class='thinking-chain'>"
+            "<button><span>Thoughts</span><mat-icon>expand_more</mat-icon></button>"
+            "</div></thinking-chain-view>"
+        )
+        self.assertEqual(extract_answer_text_from_html(only_thinking), "")
+        self.assertIsNone(completed_answer({"answer_html": only_thinking, "is_complete": True}))
+        self.assertEqual(
+            completed_answer({"answer_html": self.REAL_TURN_HTML, "is_complete": True}),
+            extract_answer_text_from_html(self.REAL_TURN_HTML),
+        )
+
+    def test_cli_normal_json_and_questions_file_emit_identical_clean_answers(self):
+        clean_1 = extract_answer_text_from_html(self.REAL_TURN_HTML)
+        clean_2 = "La validación cruzada estima el error fuera de muestra."
+
+        def fake_batch(**kwargs):
+            self.assertFalse(kwargs["include_reminder"])
+            return [clean_1, clean_2]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q_file = Path(tmp) / "questions.json"
+            q_file.write_text('["Q1", "Q2"]', encoding="utf-8")
+
+            with patch("scripts.ask_question.ask_notebooklm_batch", side_effect=fake_batch):
+                # Standard CLI output with repeated --question
+                stdout_normal = io.StringIO()
+                with patch.object(sys, "argv", [
+                    "ask_question.py",
+                    "--notebook-url", "https://notebook.google.com/notebook/test",
+                    "--question", "Q1",
+                    "--question", "Q2",
+                    "--no-reminder",
+                ]), patch("sys.stdout", stdout_normal):
+                    rc_normal = ask_main()
+
+                # --json output with --questions-file
+                stdout_json = io.StringIO()
+                with patch.object(sys, "argv", [
+                    "ask_question.py",
+                    "--notebook-url", "https://notebook.google.com/notebook/test",
+                    "--questions-file", str(q_file),
+                    "--no-reminder",
+                    "--json",
+                ]), patch("sys.stdout", stdout_json):
+                    rc_json = ask_main()
+
+        self.assertEqual(rc_normal, 0)
+        self.assertEqual(rc_json, 0)
+        self.assertIn(clean_1, stdout_normal.getvalue())
+        self.assertIn(clean_2, stdout_normal.getvalue())
+        self.assertNotIn("Thoughts", stdout_normal.getvalue())
+        self.assertNotIn("expand_more", stdout_normal.getvalue())
+        self.assertNotIn("more_horiz", stdout_normal.getvalue())
+
+        parsed = json.loads(stdout_json.getvalue())
+        self.assertEqual([item["answer"] for item in parsed], [clean_1, clean_2])
+        self.assertEqual([item["status"] for item in parsed], ["ok", "ok"])
 
 
 if __name__ == "__main__":

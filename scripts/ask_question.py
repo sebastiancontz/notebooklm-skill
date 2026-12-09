@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -87,6 +88,37 @@ _JS_HELPERS = """
         return /send|submit/i.test(label)
             || names.some((name) => ['send', 'arrow_forward', 'arrow_upward'].includes(name));
     };
+    const EXCLUDED_ANSWER_SELECTOR = [
+        'thinking-chain-view',
+        '.thinking-chain',
+        '.thinking-message',
+        '.thinking-animation',
+        'mat-icon',
+        '.mat-icon',
+        '.google-symbols',
+        '.material-icons',
+        '[class*="material-symbols"]',
+        '[fonticon]',
+        'button',
+        '.citation-marker',
+        '[data-testid="citation-marker"]',
+        'chat-actions',
+        '.actions-container',
+        '.message-actions',
+        'nb-button',
+        'nb-icon-button',
+        'debug-log-link',
+        'follow-up',
+        'script',
+        'style',
+        'svg',
+    ].join(', ');
+    const hasCleanAnswerText = (answerEl) => {
+        if (!answerEl) return false;
+        const clone = answerEl.cloneNode(true);
+        clone.querySelectorAll(EXCLUDED_ANSWER_SELECTOR).forEach((el) => el.remove());
+        return Boolean(clean(clone.textContent));
+    };
 """
 
 # Snapshot del chat en una sola llamada: turnos, si está generando y si el historial carga.
@@ -105,8 +137,7 @@ CHAT_STATE_JS = f"""(answerStartIndex) => {{
             const answerEl = answerContainer
                 ? answerContainer.querySelector('.message-text-content')
                 : null;
-            const rawAnswer = answerEl ? (answerEl.innerText || '').trim() : '';
-            const hasAnswer = Boolean(rawAnswer);
+            const hasAnswer = hasCleanAnswerText(answerEl);
             const includeDetails = index >= startIdx;
             let hasActions = false;
             let isThinking = false;
@@ -126,7 +157,8 @@ CHAT_STATE_JS = f"""(answerStartIndex) => {{
             return {{
                 index,
                 prompt: clean(promptEl ? promptEl.innerText : ''),
-                answer: includeDetails ? rawAnswer : '',
+                answer: '',
+                answer_html: includeDetails && answerEl ? answerEl.innerHTML : '',
                 has_answer: hasAnswer,
                 has_actions: hasActions,
                 is_thinking: isThinking,
@@ -182,6 +214,267 @@ SUBMIT_STATE_JS = f"""(selector) => {{
         notices,
     }};
 }}"""
+
+
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+})
+_EXCLUDED_HTML_TAGS = frozenset({
+    "thinking-chain-view", "mat-icon", "button", "chat-actions",
+    "nb-button", "nb-icon-button", "debug-log-link", "follow-up",
+    "script", "style", "svg",
+})
+_EXCLUDED_HTML_CLASSES = frozenset({
+    "thinking-chain", "thinking-message", "thinking-animation",
+    "citation-marker", "mat-icon", "google-symbols", "material-icons",
+    "actions-container", "message-actions",
+})
+_BLOCK_HTML_TAGS = frozenset({
+    "p", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6",
+})
+_PUNCTUATION_NO_LEADING_SPACE = frozenset(".,;:!?)]}")
+
+
+class _AnswerHTMLParser(HTMLParser):
+    """Extract clean answer text and Markdown formatting from NotebookLM HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._parts: List[str] = []
+        self._skip_depth = 0
+        self._tag_stack: List[Tuple[str, bool, bool]] = []
+        self._list_stack: List[List[Any]] = []
+        self._pre_depth = 0
+        self._inline_code_depth = 0
+        self._inline_code_parts: List[str] = []
+        self._table_depth = 0
+        self._table_row_cells = 0
+        self._just_skipped_inline = False
+        self._at_list_item_start = False
+
+    def _current_text(self) -> str:
+        return "".join(self._parts)
+
+    def _ensure_newlines(self, count: int) -> None:
+        if not self._parts:
+            return
+        text = self._current_text()
+        if not text.strip():
+            self._parts.clear()
+            return
+        trailing = len(text) - len(text.rstrip("\n"))
+        if trailing < count:
+            self._parts.append("\n" * (count - trailing))
+
+    def _ensure_block_break(self) -> None:
+        if self._at_list_item_start or self._table_depth > 0:
+            return
+        self._ensure_newlines(2)
+
+    @staticmethod
+    def _is_excluded(tag: str, attr_map: Dict[str, Optional[str]], classes: set) -> bool:
+        if tag in _EXCLUDED_HTML_TAGS:
+            return True
+        if attr_map.get("data-testid") == "citation-marker":
+            return True
+        if "fonticon" in attr_map:
+            return True
+        if classes & _EXCLUDED_HTML_CLASSES:
+            return True
+        return any(cls.startswith("material-symbols") for cls in classes)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        tag = tag.lower()
+        if tag in _VOID_HTML_TAGS:
+            if self._skip_depth == 0:
+                if tag == "br":
+                    self._parts.append("\n")
+                    self._just_skipped_inline = False
+                elif tag == "hr":
+                    self._ensure_block_break()
+                    self._parts.append("---\n\n")
+                    self._just_skipped_inline = False
+            return
+
+        attr_map = dict(attrs)
+        classes = set((attr_map.get("class") or "").split())
+
+        if self._skip_depth > 0 or self._is_excluded(tag, attr_map, classes):
+            self._skip_depth += 1
+            self._tag_stack.append((tag, True, False))
+            return
+
+        is_block = False
+        if tag == "pre":
+            if self._pre_depth == 0:
+                self._ensure_block_break()
+                self._parts.append("```\n")
+            self._pre_depth += 1
+        elif tag == "code" and self._pre_depth == 0:
+            if self._inline_code_depth == 0:
+                self._inline_code_parts = []
+            self._inline_code_depth += 1
+        elif tag in ("ul", "ol"):
+            if not self._list_stack:
+                self._ensure_block_break()
+            self._list_stack.append([tag, 0])
+        elif tag == "li":
+            if self._list_stack:
+                self._list_stack[-1][1] += 1
+                list_type, item_num = self._list_stack[-1]
+            else:
+                list_type, item_num = "ul", 1
+            if self._parts:
+                self._ensure_newlines(1)
+            indent = "  " * max(0, len(self._list_stack) - 1)
+            prefix = "- " if list_type == "ul" else f"{item_num}. "
+            self._parts.append(f"{indent}{prefix}")
+            self._at_list_item_start = True
+            self._just_skipped_inline = False
+        elif tag == "table":
+            self._ensure_block_break()
+            self._table_depth += 1
+        elif tag == "tr":
+            self._table_row_cells = 0
+            if self._parts and not self._current_text().endswith("\n"):
+                self._parts.append("\n")
+        elif tag in ("th", "td"):
+            if self._table_row_cells > 0:
+                self._parts.append(" | ")
+            self._table_row_cells += 1
+        elif tag in _BLOCK_HTML_TAGS or (
+            tag == "div" and ("paragraph" in classes or attr_map.get("role") == "heading")
+        ):
+            is_block = True
+            self._ensure_block_break()
+
+        self._tag_stack.append((tag, False, is_block))
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in _VOID_HTML_TAGS:
+            return
+
+        was_skipped = False
+        is_block = False
+        if self._tag_stack:
+            _, was_skipped, is_block = self._tag_stack.pop()
+
+        if was_skipped:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            if self._skip_depth == 0:
+                self._just_skipped_inline = True
+            return
+
+        if self._skip_depth > 0:
+            return
+
+        if tag == "pre" and self._pre_depth > 0:
+            self._pre_depth -= 1
+            if self._pre_depth == 0:
+                self._ensure_newlines(1)
+                self._parts.append("```\n\n")
+                self._at_list_item_start = False
+        elif tag == "code" and self._pre_depth == 0 and self._inline_code_depth > 0:
+            self._inline_code_depth -= 1
+            if self._inline_code_depth == 0:
+                code_text = re.sub(r"[ \t\r\n\xa0]+", " ", "".join(self._inline_code_parts)).strip()
+                self._inline_code_parts = []
+                if code_text:
+                    self._emit_inline_text(f"`{code_text}`")
+        elif tag in ("ul", "ol"):
+            if self._list_stack:
+                self._list_stack.pop()
+            if not self._list_stack:
+                self._ensure_newlines(2)
+        elif tag == "li":
+            self._at_list_item_start = False
+            self._ensure_newlines(1)
+        elif tag == "tr":
+            self._ensure_newlines(1)
+        elif tag == "table":
+            if self._table_depth > 0:
+                self._table_depth -= 1
+            self._ensure_newlines(2)
+        elif is_block:
+            self._ensure_block_break()
+
+    def _emit_inline_text(self, text: str) -> None:
+        if not text:
+            return
+
+        if not text.strip():
+            current = self._current_text()
+            if not current or current.endswith("\n") or self._at_list_item_start:
+                return
+            if current.endswith(" "):
+                return
+            self._parts.append(" ")
+            return
+
+        if self._just_skipped_inline:
+            self._just_skipped_inline = False
+            if text[0] in _PUNCTUATION_NO_LEADING_SPACE:
+                while self._parts and self._parts[-1].endswith(" "):
+                    trimmed = self._parts[-1][:-1]
+                    if trimmed:
+                        self._parts[-1] = trimmed
+                        break
+                    self._parts.pop()
+            elif text.startswith(" ") and self._current_text().endswith(" "):
+                text = text.lstrip(" ")
+
+        if self._at_list_item_start:
+            text = text.lstrip(" ")
+            if not text:
+                return
+            self._at_list_item_start = False
+        elif text.startswith(" ") and (not self._parts or self._current_text().endswith((" ", "\n"))):
+            text = text.lstrip(" ")
+            if not text:
+                return
+
+        self._parts.append(text)
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or not data:
+            return
+
+        if self._pre_depth > 0:
+            self._parts.append(data.replace("\r\n", "\n").replace("\r", "\n"))
+            self._at_list_item_start = False
+            self._just_skipped_inline = False
+            return
+
+        if self._inline_code_depth > 0:
+            self._inline_code_parts.append(data)
+            return
+
+        collapsed = re.sub(r"[ \t\r\n\xa0]+", " ", data)
+        self._emit_inline_text(collapsed)
+
+    def get_text(self) -> str:
+        return clean_answer_text("".join(self._parts))
+
+
+def extract_answer_text_from_html(html: Optional[str]) -> str:
+    """Extract clean answer prose and Markdown from NotebookLM's answer HTML."""
+    if not html:
+        return ""
+    parser = _AnswerHTMLParser()
+    parser.feed(html)
+    parser.close()
+    return parser.get_text()
+
+
+def _hydrate_turn_answers(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Populate clean answer text from answer_html on turns returned by CHAT_STATE_JS."""
+    for turn in turns:
+        answer_html = turn.get("answer_html")
+        if answer_html:
+            turn["answer"] = extract_answer_text_from_html(answer_html)
+    return turns
 
 
 def normalize_text(text: Optional[str]) -> str:
@@ -262,6 +555,8 @@ def completed_answer(turn: Optional[Dict[str, Any]]) -> Optional[str]:
     """Devuelve texto limpio (preservando saltos de línea) cuando el turno está completo."""
     if not turn or not turn.get("is_complete"):
         return None
+    if turn.get("answer_html") and not turn.get("answer"):
+        return extract_answer_text_from_html(turn.get("answer_html")) or None
     return clean_answer_text(turn.get("answer")) or None
 
 
@@ -443,7 +738,7 @@ def _ask_single_on_page(
 
     while time.time() < deadline:
         state = page.evaluate(CHAT_STATE_JS, answer_start_index)
-        turns = state["turns"]
+        turns = _hydrate_turn_answers(state["turns"])
         last_turns = turns
         stop_seen = stop_seen or state["generating"]
         current_turn, association = find_current_turn(
